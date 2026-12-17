@@ -1,0 +1,8 @@
+/target/
+/result
+/result-*
+/experiments/
+
+.DS_Store
+.env
+.env.local

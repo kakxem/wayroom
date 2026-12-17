@@ -1,0 +1,606 @@
+use super::*;
+
+fn write_ipc_response(mut stream: UnixStream, resp: &IpcResponse) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    if let Ok(mut line) = serde_json::to_string(resp) {
+        line.push('\n');
+        let _ = stream.write_all(line.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+const MAX_IPC_LINE_BYTES: u64 = 256 * 1024;
+
+pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned).take(MAX_IPC_LINE_BYTES);
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) => return,
+        Ok(n) if (n as u64) >= MAX_IPC_LINE_BYTES && !line.ends_with('\n') => {
+            write_ipc_response(stream, &IpcResponse::err("IPC request exceeds 256 KiB limit"));
+            return;
+        }
+        Err(err) => {
+            write_ipc_response(stream, &IpcResponse::err(format!("read error: {err}")));
+            return;
+        }
+        Ok(_) => {}
+    }
+
+    let req: IpcRequest = match serde_json::from_str(line.trim()) {
+        Ok(req) => req,
+        Err(err) => {
+            write_ipc_response(stream, &IpcResponse::err(format!("invalid JSON request: {err}")));
+            return;
+        }
+    };
+
+    // Keep inner client state up-to-date before handling any request.
+    let _ = app.display.dispatch_clients(&mut app.compositor);
+
+    match req {
+        IpcRequest::WindowInput {
+            id,
+            event:
+                crate::protocol::WindowInputEvent::PointerClick {
+                    x,
+                    y,
+                    button,
+                    count,
+                },
+        } if app.compositor.find_window(id).is_some_and(|w| w.attached) => {
+            // When attached to the host desktop, glide the visual AI cursor to (x, y) first
+            // so the user sees where it moves & hovers before the click closes a popup/menu.
+            if let Err(err) = app.compositor.inject_window_input(
+                id,
+                crate::protocol::WindowInputEvent::PointerMotion { x, y },
+            ) {
+                write_ipc_response(stream, &IpcResponse::err(format!("{err:#}")));
+                return;
+            }
+            app.flush_side_effects();
+
+            let mut stream_opt = Some(stream);
+            if let Err(err) = app.loop_handle.insert_source(
+                Timer::from_duration(Duration::from_millis(125)),
+                move |_, _, app: &mut AppData| {
+                    let res = app.compositor.inject_window_input(
+                        id,
+                        crate::protocol::WindowInputEvent::PointerClick {
+                            x,
+                            y,
+                            button,
+                            count,
+                        },
+                    );
+                    app.flush_side_effects();
+                    if let Some(s) = stream_opt.take() {
+                        match res {
+                            Ok(()) => write_ipc_response(s, &IpcResponse::ok(IpcData::Handled)),
+                            Err(err) => {
+                                write_ipc_response(s, &IpcResponse::err(format!("{err:#}")))
+                            }
+                        }
+                    }
+                    TimeoutAction::Drop
+                },
+            ) {
+                warn!("failed inserting glide-click timer: {err:?}");
+                let _ = app.compositor.inject_window_input(
+                    id,
+                    crate::protocol::WindowInputEvent::PointerClick {
+                        x,
+                        y,
+                        button,
+                        count,
+                    },
+                );
+                app.flush_side_effects();
+            }
+            return;
+        }
+        IpcRequest::WindowInput {
+            id,
+            event:
+                crate::protocol::WindowInputEvent::PointerDrag {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    button,
+                    steps,
+                    step_delay_ms,
+                },
+        } => {
+            if let Err(err) = app.compositor.inject_window_input(
+                id,
+                crate::protocol::WindowInputEvent::PointerButton {
+                    x: from_x,
+                    y: from_y,
+                    button,
+                    state: KeyState::Pressed,
+                },
+            ) {
+                write_ipc_response(stream, &IpcResponse::err(format!("{err:#}")));
+                return;
+            }
+            app.compositor.mark_drag_step(id);
+            app.flush_side_effects();
+
+            let total_steps = steps.clamp(1, 60);
+            let delay = Duration::from_millis(step_delay_ms.clamp(1, 50));
+            let mut step = 1u32;
+            let mut stream_opt = Some(stream);
+            if let Err(err) = app.loop_handle.insert_source(
+                Timer::from_duration(delay),
+                move |_, _, app: &mut AppData| {
+                    let t = f64::from(step) / f64::from(total_steps);
+                    let cur_x = from_x + (to_x - from_x) * t;
+                    let cur_y = from_y + (to_y - from_y) * t;
+                    if let Err(err) = app.compositor.inject_window_input(
+                        id,
+                        crate::protocol::WindowInputEvent::PointerMotion { x: cur_x, y: cur_y },
+                    ) {
+                        let _ = app.compositor.inject_window_input(
+                            id,
+                            crate::protocol::WindowInputEvent::PointerButton {
+                                x: cur_x,
+                                y: cur_y,
+                                button,
+                                state: KeyState::Released,
+                            },
+                        );
+                        app.flush_side_effects();
+                        if let Some(s) = stream_opt.take() {
+                            write_ipc_response(s, &IpcResponse::err(format!("{err:#}")));
+                        }
+                        return TimeoutAction::Drop;
+                    }
+                    app.compositor.mark_drag_step(id);
+                    app.flush_side_effects();
+                    if step >= total_steps {
+                        let res = app.compositor.inject_window_input(
+                            id,
+                            crate::protocol::WindowInputEvent::PointerButton {
+                                x: to_x,
+                                y: to_y,
+                                button,
+                                state: KeyState::Released,
+                            },
+                        );
+                        app.flush_side_effects();
+                        if let Some(s) = stream_opt.take() {
+                            match res {
+                                Ok(()) => write_ipc_response(s, &IpcResponse::ok(IpcData::Handled)),
+                                Err(err) => {
+                                    write_ipc_response(s, &IpcResponse::err(format!("{err:#}")))
+                                }
+                            }
+                        }
+                        return TimeoutAction::Drop;
+                    }
+                    step += 1;
+                    TimeoutAction::ToDuration(delay)
+                },
+            ) {
+                let _ = app.compositor.inject_window_input(
+                    id,
+                    crate::protocol::WindowInputEvent::PointerButton {
+                        x: from_x,
+                        y: from_y,
+                        button,
+                        state: KeyState::Released,
+                    },
+                );
+                app.flush_side_effects();
+                warn!("failed inserting window drag timer: {err:?}");
+            }
+            return;
+        }
+        other => {
+            let resp = match handle_sync_request(app, other) {
+                Ok(data) => IpcResponse::ok(data),
+                Err(err) => IpcResponse::err(format!("{err:#}")),
+            };
+            app.flush_side_effects();
+            write_ipc_response(stream, &resp);
+        }
+    }
+}
+
+fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
+    match req {
+        IpcRequest::RecordFrame { id, path, overlays } => {
+            // Focus can change between the status request and the first surface commit.
+            if app.compositor.find_window(id).is_none() {
+                return Ok(IpcData::FramePending);
+            }
+            let Some(mut frame) = app.compositor.capture_window(id)? else {
+                return Ok(IpcData::FramePending);
+            };
+            let header = if overlays.no_title && overlays.no_cursor && overlays.no_actions {
+                Vec::new()
+            } else {
+                let win = app.compositor.find_window(id).context("recording window closed")?;
+                let info = win.info(false, &app.compositor.display_handle);
+                let cursor = win.ai_cursor_overlay();
+                let mut action = if overlays.no_actions { None } else { win.recent_action() };
+                let anchor = cursor.map(|c| (c.x, c.y)).or_else(|| {
+                    overlays.no_title.then_some((frame.origin_x + frame.logical_width / 2., frame.origin_y))
+                });
+                if let (Some(c), Some(label), Some((at, _))) = (anchor, action, &win.action_label) {
+                    let alpha = ((0.8 - at.elapsed().as_secs_f32()) / 0.18).clamp(0., 1.);
+                    if crate::render::annotate_action(&mut frame, c, &info, label, alpha) {
+                        action = None;
+                    }
+                }
+                if !overlays.no_cursor {
+                    crate::render::annotate(id, &mut frame, cursor);
+                }
+                if overlays.no_title {
+                    Vec::new()
+                } else {
+                    crate::render::recording_header(frame.width as usize, &info, action)
+                }
+            };
+            let rows = header.len() / (frame.width as usize * 4);
+            let mut file = std::fs::File::create(path)?;
+            writeln!(file, "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR", frame.width, frame.height as usize + rows)?;
+            file.write_all(&header)?;
+            file.write_all(&frame.rgba)?;
+            Ok(IpcData::Handled)
+        }
+        IpcRequest::StopSession => {
+            if std::env::var_os("WAYROOM_NAMED").is_none() {
+                bail!("only named sessions can be stopped");
+            }
+            app.loop_signal.stop();
+            Ok(IpcData::Handled)
+        }
+        IpcRequest::Status => {
+            app.reap_children();
+            let host_wayland_display = app
+                .host
+                .as_ref()
+                .map(|h| h.host_display.clone())
+                .or_else(discover_host_wayland_display);
+            Ok(IpcData::Status(DaemonStatus {
+                wayland_display: app.compositor.socket_name.clone(),
+                x11_display: app.compositor.x11_display(),
+                host_wayland_display,
+                gpu_backend: app.compositor.gpu_backend_name(),
+                windows: app.compositor.window_infos(),
+                a11y_bus_address: app.a11y_bus.as_ref().map(|b| b.address.clone()),
+            }))
+        }
+        IpcRequest::Spawn {
+            command,
+            mut env,
+            width,
+            height,
+            mut isolate_dbus,
+            preset,
+        } => {
+            if command.is_empty() {
+                bail!("spawn command cannot be empty");
+            }
+            let command = apply_spawn_preset(
+                command,
+                &mut env,
+                &mut isolate_dbus,
+                preset.as_deref(),
+            );
+
+            let separate = matches!(
+                preset.unwrap_or_default().to_ascii_lowercase().as_str(),
+                "ephemeral" | "isolated"
+            );
+            let mut cmd = if separate {
+                let mut c = Command::new("dbus-run-session");
+                c.arg("--");
+                c.args(&command);
+                c
+            } else {
+                let mut c = Command::new(&command[0]);
+                c.args(&command[1..]);
+                c
+            };
+
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET")
+                .env_remove("DISPLAY")
+                .env_remove("WAYROOM_SOCKET")
+                .env_remove("WAYROOM_HOST_WAYLAND_DISPLAY")
+                .env_remove("GDK_BACKEND")
+                .env_remove("QT_QPA_PLATFORM")
+                .env_remove("SDL_VIDEODRIVER")
+                .env_remove("NO_AT_BRIDGE")
+                .env_remove("GTK_A11Y")
+                .env("WAYLAND_DISPLAY", &app.compositor.socket_name)
+                .env("XDG_SESSION_TYPE", "wayland")
+                .env("GTK_A11Y", "atspi")
+                .env("QT_ACCESSIBILITY", "1")
+                .env("ACCESSIBILITY_ENABLED", "1");
+
+            if let Some(ref a11y) = app.a11y_bus {
+                cmd.env("AT_SPI_BUS_ADDRESS", &a11y.address);
+            }
+
+            let x11_display = app.compositor.x11_display();
+            if let Some(ref disp) = x11_display {
+                cmd.env("DISPLAY", disp);
+            }
+
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+
+            if (isolate_dbus || std::env::var_os("WAYROOM_NAMED").is_some()) && !separate {
+                let running = match app.session_bus.as_mut() {
+                    Some(bus) => bus.running()?,
+                    None => false,
+                };
+                if !running {
+                    app.session_bus = Some(super::SessionBus::start(
+                        &app.compositor.socket_name,
+                        x11_display.as_deref(),
+                    )?);
+                }
+                cmd.env_remove("DBUS_STARTER_ADDRESS")
+                    .env_remove("DBUS_STARTER_BUS_TYPE")
+                    .env(
+                        "DBUS_SESSION_BUS_ADDRESS",
+                        &app.session_bus.as_ref().unwrap().address,
+                    );
+            }
+
+            // Isolate each spawned app in its own process group so WindowClose can cleanly reap
+            // lingering helper processes (e.g. dbus-run-session) once all its windows are gone.
+            unsafe {
+                cmd.pre_exec(|| {
+                    // Children must not inherit calloop's blocked shutdown signals.
+                    let mut mask = std::mem::zeroed();
+                    libc::sigemptyset(&mut mask);
+                    libc::sigaddset(&mut mask, libc::SIGTERM);
+                    libc::sigaddset(&mut mask, libc::SIGINT);
+                    if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) != 0
+                        || libc::setpgid(0, 0) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+
+            let child = cmd
+                .spawn()
+                .with_context(|| format!("failed spawning command {:?}", command))?;
+            let pid = child.id();
+            let size = width.zip(height).map(|(w, h)| (w as i32, h as i32).into());
+            app.compositor.pending_headless_spawns.insert(pid, size);
+            app.spawned_pgids.push(pid);
+            app.children.push(child);
+
+            Ok(IpcData::Spawn(SpawnResult {
+                pid,
+                wayland_display: app.compositor.socket_name.clone(),
+                x11_display,
+            }))
+        }
+        IpcRequest::CaptureWindow { id, path, max_dim } => {
+            let cap = app.compositor.capture_window(id)?
+                .context("window has no renderable elements yet")?;
+            let (img_w, img_h) = write_png_rgba8(
+                Path::new(&path),
+                cap.width,
+                cap.height,
+                &cap.rgba,
+                max_dim,
+            )?;
+            Ok(IpcData::Capture(crate::protocol::CaptureResult {
+                path,
+                width: img_w,
+                height: img_h,
+                logical_width: cap.logical_width,
+                logical_height: cap.logical_height,
+                scale: cap.scale,
+                origin_x: cap.origin_x,
+                origin_y: cap.origin_y,
+            }))
+        }
+        IpcRequest::WindowElements { .. } => {
+            // AT-SPI2 queries must never block the compositor event loop (re-entrant Wayland/D-Bus deadlock).
+            // Clients query AT-SPI2 out-of-process using `DaemonStatus.a11y_bus_address` + `WindowInfo.pid`.
+            Ok(IpcData::Elements(Vec::new()))
+        }
+        IpcRequest::WindowInput { id, event } => {
+            app.compositor.inject_window_input(id, event)?;
+            Ok(IpcData::Handled)
+        }
+        IpcRequest::WindowResize { id, width, height } => {
+            app.compositor.resize_window(id, width, height)?;
+            if let Some(host) = app.host.as_mut() {
+                if let Some(att) = host.attached.get_mut(&id) {
+                    att.width = (width as i32).max(100);
+                    att.height = (height as i32).max(100);
+                    att.needs_redraw = true;
+                }
+            }
+            Ok(IpcData::Handled)
+        }
+        IpcRequest::WindowClose { id } => {
+            let pgid = app
+                .compositor
+                .window_infos()
+                .into_iter()
+                .find(|w| w.id == id)
+                .and_then(|w| w.pid)
+                .and_then(|pid| app.find_spawned_pgid_for_pid(pid));
+            app.compositor.close_window(id)?;
+            if let Some(pgid) = pgid {
+                let _ = app.loop_handle.insert_source(
+                    Timer::from_duration(Duration::from_millis(700)),
+                    move |_, _, app: &mut AppData| {
+                        let still_has_window = app.compositor.window_infos().into_iter().any(|w| {
+                            w.pid
+                                .and_then(|p| app.find_spawned_pgid_for_pid(p))
+                                == Some(pgid)
+                        });
+                        if !still_has_window && app.spawned_pgids.contains(&pgid) {
+                            unsafe {
+                                libc::kill(-(pgid as i32), libc::SIGTERM);
+                            }
+                            app.spawned_pgids.retain(|&p| p != pgid);
+                        }
+                        TimeoutAction::Drop
+                    },
+                );
+            }
+            Ok(IpcData::Handled)
+        }
+        IpcRequest::Attach { id, on_host_close } => {
+            let (title, app_id, width, height) = {
+                let info = app
+                    .compositor
+                    .window_infos()
+                    .into_iter()
+                    .find(|w| w.id == id)
+                    .with_context(|| format!("window {id} not found"))?;
+                (info.title, info.app_id, info.width, info.height)
+            };
+            let parent_id = app.compositor.window_parent_attached_id(id);
+            let (min_sz, max_sz) = app.compositor.window_size_constraints(id);
+            app.ensure_host()?.attach_window(
+                id,
+                title,
+                app_id,
+                width,
+                height,
+                on_host_close,
+                parent_id,
+                min_sz,
+                max_sz,
+            )?;
+            if let Some(win) = app.compositor.find_window_mut(id) {
+                win.attached = true;
+                win.dirty = true;
+            }
+            Ok(IpcData::Handled)
+        }
+        IpcRequest::Detach { id } => {
+            if let Some(host) = app.host.as_mut() {
+                host.detach_window(id)?;
+            }
+            if let Some(win) = app.compositor.find_window_mut(id) {
+                win.attached = false;
+                win.needs_frame_callback = true;
+                win.dirty = true;
+            }
+            app.compositor.on_window_detached(id);
+            app.compositor.send_window_frame(id);
+            Ok(IpcData::Handled)
+        }
+    }
+}
+
+fn apply_spawn_preset(
+    command: Vec<String>,
+    env: &mut std::collections::HashMap<String, String>,
+    isolate_dbus: &mut bool,
+    preset: Option<&str>,
+) -> Vec<String> {
+    if command.is_empty() {
+        return command;
+    }
+    let raw_preset = preset.unwrap_or("dbus");
+    match raw_preset.to_ascii_lowercase().as_str() {
+        "none" | "" => {}
+        "dbus" => {
+            *isolate_dbus = true;
+        }
+        "ephemeral" | "isolated" => {
+            *isolate_dbus = true;
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let root = cache_dir()
+                .join(format!("wayroom-profile-{}-{ts}", std::process::id()))
+                .to_string_lossy()
+                .into_owned();
+            for (var, sub) in [
+                ("XDG_CONFIG_HOME", "config"),
+                ("XDG_DATA_HOME", "data"),
+                ("XDG_CACHE_HOME", "cache"),
+                ("XDG_STATE_HOME", "state"),
+            ] {
+                if !env.contains_key(var) {
+                    let dir = format!("{root}/{sub}");
+                    let _ = std::fs::create_dir_all(&dir);
+                    env.insert(var.to_string(), dir);
+                }
+            }
+        }
+        _ => {}
+    }
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_isolation_presets_have_no_app_hardcoding() {
+        let mut env = std::collections::HashMap::new();
+        let mut iso = false;
+        let cmd = apply_spawn_preset(vec!["any-app".into()], &mut env, &mut iso, Some("none"));
+        assert!(!iso);
+        assert!(env.is_empty());
+        assert_eq!(cmd, vec!["any-app"]);
+
+        let mut env_dbus = std::collections::HashMap::new();
+        let mut iso_dbus = false;
+        let cmd_dbus = apply_spawn_preset(
+            vec!["any-app".into()],
+            &mut env_dbus,
+            &mut iso_dbus,
+            Some("dbus"),
+        );
+        assert!(iso_dbus);
+        assert!(env_dbus.is_empty());
+        assert_eq!(cmd_dbus, vec!["any-app"]);
+
+        let mut env_eph = std::collections::HashMap::new();
+        let mut iso_eph = false;
+        let cmd_eph = apply_spawn_preset(
+            vec!["helium-browser".into()],
+            &mut env_eph,
+            &mut iso_eph,
+            Some("ephemeral"),
+        );
+        assert!(iso_eph);
+        assert_eq!(cmd_eph, vec!["helium-browser"]);
+        assert!(env_eph
+            .get("XDG_CONFIG_HOME")
+            .is_some_and(|v| v.contains("/wayroom-profile-")));
+        assert!(env_eph
+            .get("XDG_DATA_HOME")
+            .is_some_and(|v| v.contains("/wayroom-profile-")));
+        assert!(env_eph
+            .get("XDG_CACHE_HOME")
+            .is_some_and(|v| v.contains("/wayroom-profile-")));
+        assert!(env_eph
+            .get("XDG_STATE_HOME")
+            .is_some_and(|v| v.contains("/wayroom-profile-")));
+    }
+}

@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C link-arg=-Wl,--push-state,--no-as-needed -C link-arg=-lEGL -C link-arg=-lwayland-client -C link-arg=-Wl,--pop-state"
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Wayland/EGL/GBM/DRM build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libegl-dev \
+            libgles2-mesa-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libudev-dev \
+            libinput-dev \
+            libseat-dev \
+            libdbus-1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release archive
+        run: |
+          ARCHIVE="wayroom-linux-${{ matrix.arch }}.tar.gz"
+          mkdir -p dist
+          cp -r target/release/wayroom README.md LICENSE LICENSES assets docs skills dist/
+          tar -czf "$ARCHIVE" -C dist wayroom README.md LICENSE LICENSES assets docs skills
+          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+          export WAYROOM_INSTALL_DIR="$RUNNER_TEMP/wayroom/bin"
+          sh install.sh --archive "$ARCHIVE"
+          "$WAYROOM_INSTALL_DIR/wayroom" --version
+          test -s "$RUNNER_TEMP/wayroom/share/doc/wayroom/skills/wayroom/SKILL.md"
+          "$WAYROOM_INSTALL_DIR/wayroom" skill show | cmp skills/wayroom/SKILL.md -
+          skills="$RUNNER_TEMP/wayroom/test-skills"
+          "$WAYROOM_INSTALL_DIR/wayroom" skill install --dir "$skills"
+          cmp skills/wayroom/SKILL.md "$skills/wayroom/SKILL.md"
+          "$WAYROOM_INSTALL_DIR/wayroom" skill uninstall --dir "$skills"
+          test ! -e "$skills/wayroom"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wayroom-linux-${{ matrix.arch }}
+          path: |
+            wayroom-linux-${{ matrix.arch }}.tar.gz
+            wayroom-linux-${{ matrix.arch }}.tar.gz.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Pin the installer to this release
+        shell: python
+        run: |
+          import os, shlex
+          from pathlib import Path
+
+          script = Path("install.sh").read_text().split("\n", 1)[1]
+          repo = shlex.quote(os.environ["GITHUB_REPOSITORY"])
+          tag = shlex.quote(os.environ["GITHUB_REF_NAME"])
+          Path("artifacts/install.sh").write_text(
+              f"#!/bin/sh\nWAYROOM_REPO={repo}\nWAYROOM_VERSION={tag}\n" + script
+          )
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          files: artifacts/*

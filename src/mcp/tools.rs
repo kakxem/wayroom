@@ -1,0 +1,658 @@
+use super::*;
+
+pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value) -> Result<Vec<Value>> {
+    match name {
+        "wayroom_session" => management::session(cache, &args),
+        "wayroom_record" => cache.management.record(&args),
+        "wayroom_observe" => {
+            let id=req_u64(&args,"id")?;
+            Ok(vec![text_json(&json!({"id":id,"elements":observe(id,&args)?}))])
+        }
+        "wayroom_status" => {
+            let IpcData::Status(status) = send_ipc(&IpcRequest::Status)? else {
+                bail!("unexpected IPC response for Status");
+            };
+            Ok(vec![text_json(&status)])
+        }
+        "wayroom_spawn" => {
+            let command: Vec<String> = serde_json::from_value(
+                args.get("command")
+                    .cloned()
+                    .context("wayroom_spawn requires command: string[]")?,
+            )?;
+            let env: HashMap<String, String> = args
+                .get("env")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let width = opt_u32(&args, "width")?;
+            let height = opt_u32(&args, "height")?;
+            let isolate_dbus = args
+                .get("isolate_dbus")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let preset = args
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            if let Some(p) = preset.as_deref() {
+                if !matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "none" | "" | "dbus" | "ephemeral" | "isolated"
+                ) {
+                    bail!("unknown wayroom_spawn preset '{p}' (expected: none, dbus, ephemeral)");
+                }
+            }
+            let wait_ms = args
+                .get("wait_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(500)
+                .min(30_000);
+
+            let prev_ids: Vec<u64> = match send_ipc(&IpcRequest::Status)? {
+                IpcData::Status(st) => st.windows.into_iter().map(|w| w.id).collect(),
+                _ => Vec::new(),
+            };
+
+            let IpcData::Spawn(spawn) = send_ipc(&IpcRequest::Spawn {
+                command,
+                env,
+                width,
+                height,
+                isolate_dbus,
+                preset,
+            })?
+            else {
+                bail!("unexpected IPC response for Spawn");
+            };
+
+            let mut new_windows = Vec::new();
+            if wait_ms > 0 {
+                let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                loop {
+                    if let Ok(IpcData::Status(st)) = send_ipc(&IpcRequest::Status) {
+                        new_windows = st
+                            .windows
+                            .into_iter()
+                            .filter(|w| !prev_ids.contains(&w.id) && w.width > 0 && w.height > 0)
+                            .collect();
+                        if !new_windows.is_empty() {
+                            break;
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+
+            Ok(vec![text_json(&json!({
+                "spawn": spawn,
+                "new_windows": new_windows,
+            }))])
+        }
+        "wayroom_wait_window" => {
+            let pid = args.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32);
+            let title_contains = args.get("title_contains").and_then(|v| v.as_str());
+            let app_id = args.get("app_id").and_then(|v| v.as_str());
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5000)
+                .min(30_000);
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+            loop {
+                let IpcData::Status(st) = send_ipc(&IpcRequest::Status)? else {
+                    bail!("unexpected IPC response for Status");
+                };
+                let matched = st.windows.iter().find(|w| {
+                    w.width > 0
+                        && w.height > 0
+                        && pid.is_none_or(|p| w.pid == Some(p))
+                        && title_contains.is_none_or(|sub| w.title.contains(sub))
+                        && app_id.is_none_or(|a| w.app_id == a)
+                });
+                if let Some(win) = matched.cloned() {
+                    return Ok(vec![text_json(&json!({
+                        "window": win,
+                        "windows": st.windows,
+                    }))]);
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out after {timeout_ms}ms waiting for matching window (current windows: {:?})",
+                        st.windows
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        "wayroom_capture" => {
+            let id = req_u64(&args, "id")?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| cache.next_tmp_path(&format!("win-{id}")));
+            let path = std::path::absolute(path)?.to_string_lossy().into_owned();
+            let max_dim = Some(opt_u32(&args, "max_dim")?.unwrap_or(1280));
+            let IpcData::Capture(cap) = send_ipc(&IpcRequest::CaptureWindow { id, path, max_dim })?
+            else {
+                bail!("unexpected IPC response for CaptureWindow");
+            };
+            cache.last_window_captures.insert(id, cap.clone());
+            capture_to_mcp_content(&cap)
+        }
+        "wayroom_act" => {
+            let default_id = args.get("id").and_then(|v| v.as_u64());
+            let steps = args
+                .get("actions")
+                .or_else(|| args.get("steps"))
+                .and_then(|v| v.as_array())
+                .context("missing required array argument: actions")?;
+            let prev_commit_seqs: HashMap<u64, u64> = match send_ipc(&IpcRequest::Status) {
+                Ok(IpcData::Status(st)) => st
+                    .windows
+                    .into_iter()
+                    .map(|w| (w.id, w.commit_seq))
+                    .collect(),
+                _ => HashMap::new(),
+            };
+            let mut last_id = default_id;
+            let mut executed = 0usize;
+            for (idx, step) in steps.iter().enumerate() {
+                let action = step
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .with_context(|| format!("actions[{idx}] missing 'action'"))?;
+                if matches!(action, "wait" | "wait_ms" | "sleep") {
+                    let ms = step
+                        .get("ms")
+                        .or_else(|| step.get("wait_ms"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(100)
+                        .min(30_000);
+                    if ms > 0 {
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    executed += 1;
+                    continue;
+                }
+                let id = step
+                    .get("id")
+                    .and_then(|v| v.as_u64())
+                    .or(default_id)
+                    .with_context(|| format!("actions[{idx}] ('{action}') missing window 'id'"))?;
+                last_id = Some(id);
+                match action {
+                    "wait_for" | "expect" => {
+                        let timeout=if action=="expect"{0}else{step["timeout_ms"].as_u64().unwrap_or(5000).min(30000)};
+                        let end=Instant::now()+Duration::from_millis(timeout);
+                        loop{
+                            if condition_met(id,step)? { break; }
+                            if Instant::now()>=end{bail!("actions[{idx}] condition not met in window {id}")}
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                    }
+                    "click" => {
+                        let (lx, ly) = if step.get("ref").is_some(){
+                            let elements=observe(id,&json!({"ref":step["ref"]}))?;
+                            let e=elements.iter().find(|e|Some(e.reference.as_str())==step["ref"].as_str()).context("unknown or stale reference; observe again")?;
+                            if !e.enabled {bail!("disabled control")}
+                            let [x,y,w,h]=e.rect;
+                            (x as f64+w as f64/2.,y as f64+h as f64/2.)
+                        }else{map_window_coords(cache, id, step)?};
+                        let button = parse_button(step)?;
+                        let count = opt_u32(step, "count")?.unwrap_or(1);
+                        ensure_window_focus_settled(cache, id, lx, ly)?;
+                        send_ipc(&IpcRequest::WindowInput {
+                            id,
+                            event: WindowInputEvent::PointerClick {
+                                x: lx,
+                                y: ly,
+                                button,
+                                count,
+                            },
+                        })?;
+                    }
+                    "move" => {
+                        let (lx, ly) = map_window_coords(cache, id, step)?;
+                        send_ipc(&IpcRequest::WindowInput {
+                            id,
+                            event: WindowInputEvent::PointerMotion { x: lx, y: ly },
+                        })?;
+                    }
+                    "drag" => {
+                        let (fx, fy) =
+                            map_window_coords_xy(cache, id, step, "from_x", "from_y")?;
+                        let (tx, ty) = map_window_coords_xy(cache, id, step, "to_x", "to_y")?;
+                        let button = parse_button(step)?;
+                        let drag_steps = opt_u32(step, "steps")?.unwrap_or(12);
+                        let step_delay_ms = step
+                            .get("step_delay_ms")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(12);
+                        ensure_window_focus_settled(cache, id, fx, fy)?;
+                        send_ipc(&IpcRequest::WindowInput {
+                            id,
+                            event: WindowInputEvent::PointerDrag {
+                                from_x: fx,
+                                from_y: fy,
+                                to_x: tx,
+                                to_y: ty,
+                                button,
+                                steps: drag_steps,
+                                step_delay_ms,
+                            },
+                        })?;
+                    }
+                    "scroll" => {
+                        let (lx, ly) = map_window_coords(cache, id, step)?;
+                        let dx = step.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let dy = step.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        send_ipc(&IpcRequest::WindowInput {
+                            id,
+                            event: WindowInputEvent::PointerScroll { x: lx, y: ly, dx, dy },
+                        })?;
+                    }
+                    "key" => {
+                        let key_val = step
+                            .get("key")
+                            .with_context(|| format!("actions[{idx}] missing 'key'"))?;
+                        let keycode = resolve_keycode(key_val)?;
+                        let modifiers: Modifiers = step
+                            .get("modifiers")
+                            .cloned()
+                            .map(serde_json::from_value)
+                            .transpose()?
+                            .unwrap_or_default();
+                        send_ipc(&IpcRequest::WindowInput {
+                            id,
+                            event: WindowInputEvent::KeyCombo { keycode, modifiers },
+                        })?;
+                    }
+                    "type" => {
+                        let text = step
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .with_context(|| format!("actions[{idx}] missing 'text'"))?
+                            .to_string();
+                        let submit = step.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                        send_ipc(&IpcRequest::WindowInput {
+                            id,
+                            event: WindowInputEvent::TypeText { text, submit },
+                        })?;
+                    }
+                    other => bail!("actions[{idx}] unknown wayroom_act action: '{other}'"),
+                }
+                cache.last_focused_window_id = Some(id);
+                executed += 1;
+            }
+
+            let want_capture = args
+                .get("capture")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+                && args.get("capture_after_ms").and_then(|v| v.as_u64()) != Some(0);
+            let include_elements = args
+                .get("include_elements")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            if want_capture || include_elements {
+                if let Some(cap_id) = last_id {
+                    if let Some(delay_ms) = args
+                        .get("capture_after_ms")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&ms| ms > 0)
+                    {
+                        std::thread::sleep(Duration::from_millis(delay_ms.min(5000)));
+                    } else {
+                        // Smart frame-commit wait: return as soon as the app commits a new frame (+55ms settle), max 280ms.
+                        let prev_seq = prev_commit_seqs.get(&cap_id).copied().unwrap_or(0);
+                        let deadline = Instant::now() + Duration::from_millis(280);
+                        while Instant::now() < deadline {
+                            if let Ok(IpcData::Status(st)) = send_ipc(&IpcRequest::Status) {
+                                if st
+                                    .windows
+                                    .iter()
+                                    .find(|w| w.id == cap_id)
+                                    .is_some_and(|w| w.commit_seq != prev_seq)
+                                {
+                                    std::thread::sleep(Duration::from_millis(55));
+                                    break;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                }
+            }
+
+            let (win_state, a11y_addr) = match send_ipc(&IpcRequest::Status) {
+                Ok(IpcData::Status(st)) => {
+                    let w = last_id.and_then(|cap_id| st.windows.into_iter().find(|w| w.id == cap_id));
+                    (w, st.a11y_bus_address)
+                }
+                _ => (None, None),
+            };
+            // Query AT-SPI2 out-of-process from the MCP server (never inside the compositor daemon
+            // thread) so GTK4/Wayland popups can never deadlock waiting on the compositor!
+            let elements = if include_elements {
+                match (win_state.as_ref().and_then(|w| w.pid), a11y_addr.as_deref()) {
+                    (Some(pid), Some(addr)) => crate::compositor::a11y::query_elements_for_pid(addr, pid, &win_state.as_ref().unwrap().title, win_state.as_ref().unwrap().id, 45, |_|true),
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            let summary = if let Some(ref w) = win_state {
+                let mut obj = json!({
+                    "ok": true,
+                    "executed": executed,
+                    "window_id": w.id,
+                    "popup_count": w.popup_count,
+                    "popup_rects": w.popups,
+                });
+                if !elements.is_empty() {
+                    obj["elements_coord_space"] = json!("logical");
+                    obj["elements"] = json!(elements);
+                }
+                obj
+            } else {
+                json!({ "ok": true, "executed": executed })
+            };
+            let mut content = vec![text_json(&summary)];
+            if want_capture {
+                if let Some(cap_id) = last_id {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| cache.next_tmp_path(&format!("win-{cap_id}")));
+                    let max_dim = Some(opt_u32(&args, "max_dim")?.unwrap_or(1280));
+                    match send_ipc(&IpcRequest::CaptureWindow {
+                        id: cap_id,
+                        path,
+                        max_dim,
+                    }) {
+                        Ok(IpcData::Capture(cap)) => {
+                            cache.last_window_captures.insert(cap_id, cap.clone());
+                            content.extend(capture_to_mcp_content(&cap)?);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            content.push(text_json(&json!({ "capture_error": format!("{err:#}") })));
+                        }
+                    }
+                }
+            }
+            Ok(content)
+        }
+        "wayroom_resize" => {
+            let id = req_u64(&args, "id")?;
+            let width = req_u32(&args, "width")?;
+            let height = req_u32(&args, "height")?;
+            send_ipc(&IpcRequest::WindowResize { id, width, height })?;
+            cache.last_window_captures.remove(&id);
+            let mut content = vec![text_json(&json!({ "ok": true, "width": width, "height": height }))];
+            maybe_capture_after(cache, id, &args, &mut content)?;
+            Ok(content)
+        }
+        "wayroom_close" => {
+            let id = req_u64(&args, "id")?;
+            send_ipc(&IpcRequest::WindowClose { id })?;
+            cache.last_window_captures.remove(&id);
+            if cache.last_focused_window_id == Some(id) {
+                cache.last_focused_window_id = None;
+            }
+            Ok(vec![text_json(&json!({ "ok": true }))])
+        }
+        "wayroom_attach" => {
+            let id = req_u64(&args, "id")?;
+            let on_host_close = match args.get("on_host_close").and_then(|v| v.as_str()) {
+                Some("Close") | Some("close") => AttachCloseAction::Close,
+                _ => AttachCloseAction::Detach,
+            };
+            send_ipc(&IpcRequest::Attach { id, on_host_close })?;
+            Ok(vec![text_json(&json!({ "ok": true, "attached": true, "id": id }))])
+        }
+        "wayroom_detach" => {
+            let id = req_u64(&args, "id")?;
+            send_ipc(&IpcRequest::Detach { id })?;
+            Ok(vec![text_json(&json!({ "ok": true, "attached": false, "id": id }))])
+        }
+        other => bail!("unknown tool: {other}"),
+    }
+}
+
+
+pub(super) fn mcp_tool_definitions() -> Value {
+    let modifiers_schema = json!({
+        "type": "object",
+        "properties": {
+            "ctrl": { "type": "boolean" },
+            "shift": { "type": "boolean" },
+            "alt": { "type": "boolean" },
+            "logo": { "type": "boolean" }
+        }
+    });
+    let button_schema = json!({
+        "type": "string",
+        "enum": ["Left", "Right", "Middle", "Back", "Forward"],
+        "default": "Left"
+    });
+    let coord_space_schema = json!({
+        "type": "string",
+        "enum": ["image_px", "logical"],
+        "default": "image_px",
+        "description": "Coordinate space for x/y ('image_px' scales from latest capture pixels; 'logical' uses raw compositor logical units)."
+    });
+
+    json!([
+        management::session_schema(),
+        management::record_schema(),
+        {"name":"wayroom_observe","description":"Read AT-SPI controls. Combine exact name, role, enabled and case-sensitive text substring filters. Pass ref to click.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"text":{"type":"string","minLength":1},"role":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id"]}},
+        {
+            "name": "wayroom_status",
+            "description": "Inspect wayroom daemon status, inner Wayland/XWayland sockets, GPU backend, and all managed windows.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "wayroom_spawn",
+            "description": "Launch an app inside the Wayroom compositor with clean inner WAYLAND_DISPLAY and XWayland DISPLAY (without stealing host focus).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "width": { "type": "integer", "minimum": 100 },
+                    "height": { "type": "integer", "minimum": 100 },
+                    "isolate_dbus": { "type": "boolean", "default": false, "description": "Use the shared private Wayroom bus even with preset none." },
+                    "preset": { "type": "string", "enum": ["none", "dbus", "ephemeral"], "default": "dbus", "description": "dbus shares a private session across Wayroom apps (default), none inherits the host bus, ephemeral creates a separate bus and temporary XDG profile." },
+                    "wait_ms": { "type": "integer", "default": 500, "description": "Wait up to N ms for a new window to map and report it." }
+                },
+                "required": ["command"]
+            }
+        },
+        {
+            "name": "wayroom_wait_window",
+            "description": "Wait until a window matching pid/title_contains/app_id maps inside Wayroom with non-zero dimensions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pid": { "type": "integer" },
+                    "title_contains": { "type": "string" },
+                    "app_id": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "default": 5000 }
+                }
+            }
+        },
+        {
+            "name": "wayroom_capture",
+            "description": "Render and capture a Wayroom window (including active GTK4/Wayland xdg_popups) as a PNG without moving or focusing host windows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "path": { "type": "string" },
+                    "max_dim": { "type": "integer", "default": 1280 }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "wayroom_act",
+            "description": "Execute one or more actions (click, move, drag, scroll, key, type, wait) inside isolated compositor windows in a single call. Returns updated PNG capture + popup_count/popup_rects by default (set capture=false or capture_after_ms=0 to skip).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "Default target window ID for actions that omit 'id'." },
+                    "actions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "wait","wait_for","expect"] },
+                                "id": { "type": "integer" },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "ref":{"type":"string","description":"Element reference from observe for click or wait_for/expect"},
+                                "role":{"type":"string"},
+                                "name":{"type":"string"},
+                                "enabled":{"type":"boolean"},
+                                "timeout_ms":{"type":"integer"},
+                                "popup_count":{"type":"integer","minimum":0},
+                                "from_x": { "type": "number" },
+                                "from_y": { "type": "number" },
+                                "to_x": { "type": "number" },
+                                "to_y": { "type": "number" },
+                                "button": button_schema,
+                                "count": { "type": "integer", "default": 1 },
+                                "steps": { "type": "integer", "default": 12 },
+                                "step_delay_ms": { "type": "integer", "default": 12 },
+                                "dx": { "type": "number" },
+                                "dy": { "type": "number" },
+                                "key": { "oneOf": [{ "type": "string" }, { "type": "integer" }] },
+                                "modifiers": modifiers_schema,
+                                "text": { "type": "string" },
+                                "submit": { "type": "boolean" },
+                                "ms": { "type": "integer", "description": "Wait duration in milliseconds for action='wait'." },
+                                "coord_space": coord_space_schema
+                            },
+                            "required": ["action"]
+                        }
+                    },
+                    "capture": { "type": "boolean", "default": true, "description": "Return an updated PNG capture after actions (default true; waits smartly for next surface commit)." },
+                    "capture_after_ms": { "type": "integer", "description": "Override smart commit-wait with a fixed delay (ms); set 0 to disable capture." },
+                    "include_elements": { "type": "boolean", "default": false, "description": "Include visible AT-SPI2 accessible elements (name, role, enabled, logical rect [x,y,w,h]) in the JSON response when available." },
+                    "max_dim": { "type": "integer", "default": 1280 }
+                },
+                "required": ["actions"]
+            }
+        },
+        {
+            "name": "wayroom_resize",
+            "description": "Resize a Wayroom window logically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "width": { "type": "integer", "minimum": 100 },
+                    "height": { "type": "integer", "minimum": 100 },
+                    "capture_after_ms": { "type": "integer" }
+                },
+                "required": ["id", "width", "height"]
+            }
+        },
+        {
+            "name": "wayroom_close",
+            "description": "Request closing a Wayroom window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "integer" } },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "wayroom_attach",
+            "description": "Promote a live sandbox window onto the user's host Wayland desktop as a native interactive window without restarting the app.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "on_host_close": { "type": "string", "enum": ["Detach", "Close"], "default": "Detach" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "wayroom_detach",
+            "description": "Pull an attached window back off the user's host desktop into the background headless compositor without killing or resetting the app.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "integer" } },
+                "required": ["id"]
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_window_coords_applies_negative_csd_origin() {
+        let mut cache = McpSessionCache::default();
+        cache.last_window_captures.insert(
+            1,
+            CaptureResult {
+                path: "/tmp/test.png".into(),
+                width: 620,
+                height: 420,
+                logical_width: 1240.0,
+                logical_height: 840.0,
+                scale: 1.0,
+                origin_x: -20.0,
+                origin_y: -20.0,
+            },
+        );
+        // Pixel (10, 10) in half-scaled PNG => (20, 20) in bounds => (0, 0) in window geometry!
+        let (lx, ly) = map_window_coords(&cache, 1, &json!({ "x": 10.0, "y": 10.0 })).unwrap();
+        assert!((lx - 0.0).abs() < 1e-6, "expected 0.0, got {lx}");
+        assert!((ly - 0.0).abs() < 1e-6, "expected 0.0, got {ly}");
+
+        // Pixel (50, 250) in half-scaled PNG => (100, 500) in bounds => (80, 480) in window geometry!
+        let (lx2, ly2) = map_window_coords(&cache, 1, &json!({ "x": 50.0, "y": 250.0 })).unwrap();
+        assert!((lx2 - 80.0).abs() < 1e-6, "expected 80.0, got {lx2}");
+        assert!((ly2 - 480.0).abs() < 1e-6, "expected 480.0, got {ly2}");
+    }
+}
+
+fn observe(id:u64, selector:&Value)->Result<Vec<crate::protocol::AccessibleElement>>{
+    let IpcData::Status(st)=send_ipc(&IpcRequest::Status)? else{bail!("missing status")};
+    let w=st.windows.iter().find(|w|w.id==id).context("unknown window")?;
+    Ok(crate::compositor::a11y::query_elements_for_pid(st.a11y_bus_address.as_deref().context("no AT-SPI bus")?,w.pid.context("missing pid")?,&w.title,id,150,|e|matches_element(e,selector)))
+}
+fn matches_element(e:&crate::protocol::AccessibleElement,s:&Value)->bool{
+    s.get("ref").is_none_or(|v|v==&e.reference)
+    && s.get("name").is_none_or(|v|v==&e.name)
+    && s.get("role").is_none_or(|v|v==&e.role)
+    && s.get("enabled").is_none_or(|v|v==e.enabled)
+    && s.get("text").is_none_or(|v|v.as_str().is_some_and(|t|!t.is_empty()&&e.name.contains(t)))
+}
+
+fn condition_met(id:u64,s:&Value)->Result<bool>{
+    if let Some(count)=s.get("popup_count"){
+        let IpcData::Status(st)=send_ipc(&IpcRequest::Status)? else{bail!("missing status")};
+        let w=st.windows.iter().find(|w|w.id==id).context("unknown window")?;
+        if count.as_u64()!=Some(w.popup_count as u64){return Ok(false)}
+        if !["ref","name","text","role","enabled"].iter().any(|k|s.get(k).is_some()){return Ok(true)}
+    }
+    if !["ref","name","text","role","enabled"].iter().any(|k|s.get(k).is_some()){bail!("missing condition")}
+    Ok(!observe(id,s)?.is_empty())
+}

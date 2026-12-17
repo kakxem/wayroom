@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title">
+  <title id="title">Wayroom</title>
+  <rect x="4" y="4" width="120" height="120" rx="31" fill="#121929"/>
+  <rect x="37" y="25" width="67" height="60" rx="12" fill="#9475ff"/>
+  <rect x="21" y="41" width="69" height="60" rx="12" fill="#62e6cf" stroke="#121929" stroke-width="6"/>
+  <path d="M37 60l9 23 10-17 9 17 9-23" stroke="#121929" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M84 74l31 14-13 5 6 12-8 4-6-12-10 10z" fill="#fff" stroke="#121929" stroke-width="4" stroke-linejoin="round"/>
+</svg>

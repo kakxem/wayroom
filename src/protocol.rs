@@ -218,6 +218,16 @@ pub struct RecordingOverlays {
     pub no_title: bool,
 }
 
+/// Screenshot limits are independent of the video canvas. Both recording
+/// modes may fit large inputs before readback and reserve space for a title.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub enum CaptureSize {
+    #[default]
+    Native,
+    Limit(u32),
+    Video { title: bool },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", content = "args")]
 pub enum IpcRequest {
@@ -298,6 +308,16 @@ pub struct WindowInfo {
     pub commit_seq: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AiCursorOverlay {
+    pub x: f64,
+    pub y: f64,
+    pub alpha: f32,
+    pub active: bool,
+    pub clicking: bool,
+    pub size: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub wayland_display: String,
@@ -316,7 +336,7 @@ pub struct SpawnResult {
     pub x11_display: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureResult {
     pub path: String,
     pub width: u32,
@@ -381,87 +401,12 @@ pub fn compute_scaled_dims(src_w: u32, src_h: u32, max_dim: Option<u32>) -> (u32
     }
 }
 
-pub fn downscale_rgba8_bilinear(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Vec<u8> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return Vec::new();
-    }
-    if src_w == dst_w && src_h == dst_h {
-        return src.to_vec();
-    }
-    let Some(expected) = (src_w as usize)
-        .checked_mul(src_h as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
-        return Vec::new();
-    };
-    if src.len() < expected {
-        return Vec::new();
-    }
-
-    let Some(dst_len) = (dst_w as usize)
-        .checked_mul(dst_h as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
-        return Vec::new();
-    };
-    let mut dst = vec![0u8; dst_len];
-    let sw = src_w as usize;
-    let max_x = (src_w - 1) as usize;
-    let max_y = (src_h - 1) as usize;
-    let sx_ratio = f64::from(src_w) / f64::from(dst_w);
-    let sy_ratio = f64::from(src_h) / f64::from(dst_h);
-
-    for dy in 0..(dst_h as usize) {
-        let fy = ((dy as f64 + 0.5) * sy_ratio - 0.5).clamp(0.0, max_y as f64);
-        let y0 = fy.floor() as usize;
-        let y1 = (y0 + 1).min(max_y);
-        let wy = fy - (y0 as f64);
-        let wy0 = 1.0 - wy;
-
-        for dx in 0..(dst_w as usize) {
-            let fx = ((dx as f64 + 0.5) * sx_ratio - 0.5).clamp(0.0, max_x as f64);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(max_x);
-            let wx = fx - (x0 as f64);
-            let wx0 = 1.0 - wx;
-
-            let w00 = wx0 * wy0;
-            let w10 = wx * wy0;
-            let w01 = wx0 * wy;
-            let w11 = wx * wy;
-
-            let i00 = (y0 * sw + x0) * 4;
-            let i10 = (y0 * sw + x1) * 4;
-            let i01 = (y1 * sw + x0) * 4;
-            let i11 = (y1 * sw + x1) * 4;
-            let out = (dy * (dst_w as usize) + dx) * 4;
-
-            for c in 0..4 {
-                let val = f64::from(src[i00 + c]) * w00
-                    + f64::from(src[i10 + c]) * w10
-                    + f64::from(src[i01 + c]) * w01
-                    + f64::from(src[i11 + c]) * w11;
-                dst[out + c] = val.round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-
-    dst
-}
-
 pub fn write_png_rgba8(
     path: &Path,
-    src_w: u32,
-    src_h: u32,
-    rgba: &[u8],
-    max_dim: Option<u32>,
-) -> Result<(u32, u32)> {
+    out_w: u32,
+    out_h: u32,
+    pixels: &[u8],
+) -> Result<()> {
     if !path.is_absolute() {
         bail!("capture path must be absolute: {}", path.display());
     }
@@ -471,15 +416,6 @@ pub fn write_png_rgba8(
                 .with_context(|| format!("failed creating parent directory {}", parent.display()))?;
         }
     }
-
-    let (out_w, out_h) = compute_scaled_dims(src_w, src_h, max_dim);
-    let tmp_pixels;
-    let pixels: &[u8] = if out_w != src_w || out_h != src_h {
-        tmp_pixels = downscale_rgba8_bilinear(rgba, src_w, src_h, out_w, out_h);
-        &tmp_pixels
-    } else {
-        rgba
-    };
 
     let file = std::fs::File::create(path)
         .with_context(|| format!("failed creating PNG at {}", path.display()))?;
@@ -493,7 +429,7 @@ pub fn write_png_rgba8(
     png_writer.write_image_data(pixels)?;
     png_writer.finish()?;
 
-    Ok((out_w, out_h))
+    Ok(())
 }
 
 const NAMED_KEYS: &[(u32, &str)] = &[

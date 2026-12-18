@@ -20,6 +20,7 @@
             libglvnd
             mesa
             libgbm
+            pixman
             udev
           ];
         in
@@ -50,6 +51,7 @@
             libglvnd
             mesa
             libgbm
+            pixman
             udev
           ];
         in

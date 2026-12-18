@@ -75,8 +75,8 @@ use smithay::wayland::xdg_activation::{
 use tracing::{debug, trace, warn};
 
 use crate::daemon::AppData;
-use crate::protocol::{KeyState, Modifiers, WindowInfo, WindowInputEvent};
-use crate::render::{AiCursorOverlay, GpuContext, RenderedCapture, WindowRenderCache};
+use crate::protocol::{CaptureSize, KeyState, Modifiers, WindowInfo, WindowInputEvent};
+use crate::render::{AiCursorOverlay, GpuContext, HostScene, HostView, RenderedCapture, WindowRenderCache};
 
 #[derive(Default)]
 pub struct InnerClientData {
@@ -194,6 +194,7 @@ impl InnerWindow {
             x,
             y,
             alpha: if visibility == 0. { 0. } else { alpha },
+            size: (36. * visibility).round().max(1.) as i32,
             active,
             clicking,
         })
@@ -706,6 +707,8 @@ impl WayroomState {
             return;
         }
         win.scale = scale_f;
+        // A scale change affects capture geometry even before the next client commit.
+        win.commit_seq = win.commit_seq.wrapping_add(1);
         let surface = win.wl_surface().clone();
         let integer_scale = scale_f.ceil().max(1.0) as i32;
         with_surfaces_surface_tree(&surface, |s, data| {
@@ -789,99 +792,70 @@ impl WayroomState {
         }
     }
 
-    pub fn capture_window(&mut self, id: u64) -> Result<Option<RenderedCapture>> {
-        let (window, scale, surface, layers) = {
-            let Some(win) = self.find_window_mut(id) else {
-                bail!("window {id} not found");
-            };
-            win.needs_frame_callback = true;
-            (
-                win.window.clone(),
-                win.scale,
-                win.wl_surface().clone(),
-                win.popup_layers(),
-            )
+    pub fn capture_window(
+        &mut self,
+        id: u64,
+        max_dim: Option<u32>,
+    ) -> Result<Option<RenderedCapture>> {
+        let Some(win) = self.find_window_mut(id) else {
+            bail!("window {id} not found");
         };
-
-        // Flush frame callbacks promptly so animating apps advance frames on capture loops.
+        win.needs_frame_callback = true;
+        let surface = win.wl_surface().clone();
         let now = self.start_time.elapsed();
         let output = self.output.clone();
         send_frames_surface_tree(&surface, &output, now, None, |_, _| Some(output.clone()));
-
-        let cap = self
-            .ensure_gpu()?
-            .render_window_capture(&window, &layers, scale)?;
-        trim_heap();
-        Ok(cap)
+        self.sample_window(id, max_dim.map_or(CaptureSize::Native, CaptureSize::Limit))
     }
 
-    pub fn render_attached_window_xrgb8(
-        &mut self,
-        id: u64,
-        width: i32,
-        height: i32,
-        pill_pos: (f64, f64),
-        detach_hover_t: f32,
-        ui_scale: f64,
-    ) -> Result<Vec<u8>> {
-        let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
+    // Recording observes the scene on its own clock. Frame callbacks already
+    // run on the output clock, independent of the number of recorders.
+    pub fn sample_window(&mut self, id: u64, size: CaptureSize) -> Result<Option<RenderedCapture>> {
+        let Some(win) = self.find_window(id) else {
             bail!("window {id} not found");
         };
-        let window = self.windows[idx].window.clone();
-        let layers = self.windows[idx].popup_layers();
-        let scale = self.windows[idx].scale;
-        let ai_cursor = self.windows[idx].ai_cursor_overlay();
-        let mut cache = self.windows[idx].render_cache.take();
-        let res = self.ensure_gpu()?.render_window_xrgb8(
-            &window,
-            &layers,
-            &mut cache,
-            width,
-            height,
-            scale,
-            id,
-            ai_cursor,
-            pill_pos,
-            detach_hover_t,
-            ui_scale,
-        );
-        self.windows[idx].render_cache = cache;
-        if res.is_ok() {
-            self.windows[idx].dirty = false;
+        let (window, scale, layers) = (win.window.clone(), win.scale, win.popup_layers());
+        if layers.is_empty() {
+            if let Some(frame) = crate::render::capture_shm(&window, scale, size) {
+                return Ok(Some(frame));
+            }
         }
-        res
+        self.ensure_gpu()?
+            .render_window_capture(&window, &layers, scale, size)
+    }
+
+    fn host_scene(&self, id: u64, view: HostView) -> Result<(usize, HostScene)> {
+        let idx = self.windows.iter().position(|w| w.id == id)
+            .with_context(|| format!("window {id} not found"))?;
+        let win = &self.windows[idx];
+        Ok((idx, HostScene {
+            window: win.window.clone(),
+            layers: win.popup_layers(),
+            scale: win.scale,
+            id,
+            cursor: win.ai_cursor_overlay(),
+            view,
+        }))
+    }
+
+    pub fn render_attached_window_xrgb8(&mut self, id: u64, view: HostView) -> Result<Vec<u8>> {
+        let (idx, scene) = self.host_scene(id, view)?;
+        let mut cache = self.windows[idx].render_cache.take();
+        let pixels = self.ensure_gpu().and_then(|gpu| gpu.render_window_xrgb8(scene, &mut cache));
+        self.windows[idx].render_cache = cache;
+        let pixels = pixels?;
+        self.windows[idx].dirty = false;
+        Ok(pixels)
     }
 
     pub fn render_attached_window_dmabuf(
         &mut self,
         id: u64,
+        view: HostView,
         dmabuf: &mut smithay::backend::allocator::dmabuf::Dmabuf,
-        width: i32,
-        height: i32,
-        pill_pos: (f64, f64),
-        detach_hover_t: f32,
-        ui_scale: f64,
     ) -> Result<()> {
-        let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
-            bail!("window {id} not found");
-        };
-        let window = self.windows[idx].window.clone();
-        let layers = self.windows[idx].popup_layers();
-        let scale = self.windows[idx].scale;
-        let ai_cursor = self.windows[idx].ai_cursor_overlay();
-        self.ensure_gpu()?.render_window_to_dmabuf(
-            &window,
-            &layers,
-            dmabuf,
-            width,
-            height,
-            scale,
-            id,
-            ai_cursor,
-            pill_pos,
-            detach_hover_t,
-            ui_scale,
-        )?;
+        let (idx, scene) = self.host_scene(id, view)?;
+        self.ensure_gpu()?.render_window_to_dmabuf(scene, dmabuf)?;
         self.windows[idx].dirty = false;
         Ok(())
     }
@@ -1855,18 +1829,34 @@ mod tests {
 impl WayroomState {
     /// A client without a mapped window may still hold DMA-BUF feedback.
     pub fn reclaim_idle_gpu(&mut self) {
-        if self.gpu.is_none() { return; }
-        self.clients.retain(|client| client.upgrade().is_some_and(|c| !c.disconnected.load(std::sync::atomic::Ordering::Acquire)));
-        if !self.clients.is_empty() || !self.windows.is_empty() || self.xwayland.as_ref().is_some_and(|d| d.running) {
+        if self.gpu.is_none() {
+            return;
+        }
+        self.clients.retain(|client| {
+            client
+                .upgrade()
+                .is_some_and(|c| !c.disconnected.load(std::sync::atomic::Ordering::Acquire))
+        });
+        if !self.clients.is_empty()
+            || !self.windows.is_empty()
+            || self.xwayland.as_ref().is_some_and(|d| d.running)
+        {
             self.gpu_idle_since = None;
             return;
         }
-        if self.gpu_idle_since.get_or_insert_with(Instant::now).elapsed().as_secs() < 10 {
+        if self
+            .gpu_idle_since
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            .as_secs()
+            < 10
+        {
             return;
         }
         if let Some(mut gpu) = self.gpu.take() {
             if let Some(global) = gpu.dmabuf_global.take() {
-                self.dmabuf_state.destroy_global::<Self>(&self.display_handle, global);
+                self.dmabuf_state
+                    .destroy_global::<Self>(&self.display_handle, global);
             }
         }
         self.gpu_idle_since = None;

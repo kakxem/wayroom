@@ -1,5 +1,9 @@
 mod overlay;
-pub(crate) use overlay::{annotate, annotate_action, recording_header};
+pub(crate) mod pixels;
+mod shm;
+
+pub(crate) use overlay::{OverlayCache, OverlayTarget};
+pub(crate) use shm::capture as capture_shm;
 
 pub use overlay::{attach_pill_logical_size, detach_start};
 use overlay::{build_ai_cursor_buffer, build_attach_pill_buffer, build_detach_tooltip_buffer};
@@ -20,7 +24,7 @@ use smithay::backend::renderer::element::memory::{
     MemoryRenderBuffer, MemoryRenderBufferRenderElement,
 };
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
-use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
+use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement, RescaleRenderElement};
 use smithay::backend::renderer::element::{AsRenderElements, Element, Kind};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTarget, GlesTexture};
 use smithay::backend::renderer::{
@@ -41,13 +45,79 @@ smithay::backend::renderer::element::render_elements! {
     Memory = MemoryRenderBufferRenderElement<R>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct AiCursorOverlay {
-    pub x: f64,
-    pub y: f64,
-    pub alpha: f32,
-    pub active: bool,
-    pub clicking: bool,
+pub use crate::protocol::AiCursorOverlay;
+use crate::protocol::CaptureSize;
+
+impl CaptureSize {
+    fn dimensions(self, w: u32, h: u32) -> (u32, u32) {
+        let title = match self {
+            Self::Native => return (w, h),
+            Self::Limit(max) => return crate::protocol::compute_scaled_dims(w, h, Some(max)),
+            Self::Video { title } => title,
+        };
+        // At native size the recorder can resample only the changed strips.
+        // On a large input, avoid moving an entire HD or 4K frame across
+        // processes. Fit once, reserving the caption at output resolution.
+        if u64::from(w) * u64::from(h) < u64::from(pixels::W * pixels::H * 2) {
+            return (w, h);
+        }
+        let rows = |width| {
+            if title {
+                overlay::caption_height(width)
+            } else {
+                0
+            }
+        };
+        let area = pixels::fit(w, h.saturating_add(rows(w)));
+        let out_h = area.h.saturating_sub(rows(area.w));
+        if area.w < 240 || out_h < 2 {
+            return (w, h);
+        }
+        (area.w, out_h)
+    }
+}
+
+// Keep shared edges and popup offsets identical across software and GL capture.
+fn capture_elements<E: Element>(
+    elements: &[E],
+    scale: Scale<f64>,
+    bounds: Rectangle<i32, Physical>,
+    size: Size<i32, Physical>,
+) -> Vec<RelocateRenderElement<RescaleRenderElement<&E>>> {
+    let ratio = Scale {
+        x: f64::from(size.w) / f64::from(bounds.size.w),
+        y: f64::from(size.h) / f64::from(bounds.size.h),
+    };
+    // Round shared edges only once. Rounding each width independently
+    // would open seams between adjacent subsurfaces at fractional scales.
+    let edge = |p: Point<i32, Physical>| {
+        (p - bounds.loc)
+            .to_f64()
+            .upscale(ratio)
+            .to_i32_round::<i32>()
+    };
+    elements
+        .iter()
+        .filter_map(|elem| {
+            let geo = elem.geometry(scale);
+            let start = edge(geo.loc);
+            let end = edge(geo.loc + geo.size.to_point());
+            let dst = end - start;
+            if dst.x <= 0 || dst.y <= 0 {
+                return None;
+            }
+            let factor = Scale {
+                x: f64::from(dst.x) / f64::from(geo.size.w),
+                y: f64::from(dst.y) / f64::from(geo.size.h),
+            };
+            let element = RescaleRenderElement::from_element(elem, geo.loc, factor);
+            Some(RelocateRenderElement::from_element(
+                element,
+                start,
+                Relocate::Absolute,
+            ))
+        })
+        .collect()
 }
 
 pub struct GpuContext {
@@ -70,6 +140,24 @@ struct OverlayBuffers {
     attach_pill_scale: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct HostView {
+    pub width: i32,
+    pub height: i32,
+    pub pill_pos: (f64, f64),
+    pub detach_hover_t: f32,
+    pub ui_scale: f64,
+}
+
+pub(crate) struct HostScene {
+    pub window: Window,
+    pub layers: Vec<(Window, Point<i32, smithay::utils::Logical>)>,
+    pub scale: f64,
+    pub id: u64,
+    pub cursor: Option<AiCursorOverlay>,
+    pub view: HostView,
+}
+
 pub struct WindowRenderCache {
     pub texture: GlesTexture,
     pub damage_tracker: OutputDamageTracker,
@@ -87,6 +175,25 @@ pub struct RenderedCapture {
     pub origin_x: f64,
     pub origin_y: f64,
     pub rgba: Vec<u8>,
+}
+
+fn scene_bounds<E: Element>(elements: &[E], scale: Scale<f64>) -> Option<Rectangle<i32, Physical>> {
+    elements.iter().map(|e| e.geometry(scale)).reduce(|a, b| a.merge(b))
+}
+
+impl RenderedCapture {
+    // Keep input coordinates relative to the original scene even when readback is scaled.
+    fn from_scene(bounds: Rectangle<i32, Physical>, scale: Scale<f64>, size: CaptureSize) -> Self {
+        let (width, height) = size.dimensions(bounds.size.w as u32, bounds.size.h as u32);
+        Self {
+            width, height, rgba: Vec::new(),
+            logical_width: f64::from(bounds.size.w) / scale.x,
+            logical_height: f64::from(bounds.size.h) / scale.y,
+            scale: scale.x,
+            origin_x: f64::from(bounds.loc.x) / scale.x,
+            origin_y: f64::from(bounds.loc.y) / scale.y,
+        }
+    }
 }
 
 pub(crate) fn find_render_node_paths() -> Vec<PathBuf> {
@@ -246,44 +353,81 @@ impl GpuContext {
         elements
     }
 
+    // A native-sized, untransformed texture already contains the result of
+    // composing a single opaque layer over transparent black. Some imported
+    // textures cannot be bound as a framebuffer; fall back in that case.
+    fn read_single_texture(
+        &mut self,
+        elements: &[WaylandSurfaceRenderElement<GlesRenderer>],
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u8>> {
+        use smithay::backend::renderer::{element::surface::WaylandSurfaceTexture, Texture};
+        let [layer] = elements else { return None };
+        let WaylandSurfaceTexture::Texture(texture) = layer.texture() else {
+            return None;
+        };
+        let rect = Rectangle::from_size(texture.size());
+        if layer.transform() != Transform::Normal
+            || layer.alpha() != 1.0
+            || texture.is_y_inverted()
+            || texture.width() != width
+            || texture.height() != height
+            || layer.src() != rect.to_f64()
+        {
+            return None;
+        }
+        let opaque = match texture.format()? {
+            Fourcc::Abgr8888 | Fourcc::Argb8888 => false,
+            Fourcc::Xbgr8888 | Fourcc::Xrgb8888 => true,
+            _ => return None,
+        };
+        let mapping = self
+            .renderer
+            .copy_texture(texture, rect, Fourcc::Abgr8888)
+            .ok()?;
+        let mut pixels = self.renderer.map_texture(&mapping).ok()?.to_vec();
+        if opaque {
+            for p in pixels.as_chunks_mut::<4>().0 {
+                p[3] = 255;
+            }
+        }
+        Some(pixels)
+    }
+
     pub fn render_window_capture(
         &mut self,
         window: &Window,
         layers: &PopupLayers,
         scale_f: f64,
+        capture_size: CaptureSize,
     ) -> Result<Option<RenderedCapture>> {
         let scale = Scale::from(scale_f);
         let geo = window.geometry();
         let loc = Point::from((-geo.loc.x, -geo.loc.y)).to_physical_precise_round(scale);
         let elements = self.window_elements(window, layers, loc, scale);
 
-        if elements.is_empty() {
+        let Some(bounds) = scene_bounds(&elements, scale) else {
             return Ok(None);
-        }
-
-        let bounds: Rectangle<i32, Physical> = elements
-            .iter()
-            .map(|e| e.geometry(scale))
-            .reduce(|a, b| a.merge(b))
-            .unwrap_or_default();
+        };
 
         if bounds.size.w <= 0 || bounds.size.h <= 0 {
             bail!("window has empty rendered bounds: {:?}", bounds.size);
         }
 
-        let relocated: Vec<_> = elements
-            .iter()
-            .map(|elem| {
-                RelocateRenderElement::from_element(
-                    elem,
-                    bounds.loc.upscale(-1),
-                    Relocate::Relative,
-                )
-            })
-            .collect();
+        let mut capture = RenderedCapture::from_scene(bounds, scale, capture_size);
+        let (width, height) = (capture.width, capture.height);
+        if (width, height) == (bounds.size.w as u32, bounds.size.h as u32) {
+            if let Some(bytes) = self.read_single_texture(&elements, width, height) {
+                let _ = self.renderer.cleanup_texture_cache();
+                capture.rgba = bytes;
+                return Ok(Some(capture));
+            }
+        }
+        let size = Size::<i32, Physical>::from((width as i32, height as i32));
+        let relocated = capture_elements(&elements, scale, bounds, size);
 
-        let buf_size: Size<i32, BufferCoords> =
-            bounds.size.to_logical(1).to_buffer(1, Transform::Normal);
+        let buf_size: Size<i32, BufferCoords> = size.to_logical(1).to_buffer(1, Transform::Normal);
         let mut texture: GlesTexture = self
             .renderer
             .create_buffer(Fourcc::Abgr8888, buf_size)
@@ -293,7 +437,7 @@ impl GpuContext {
                 .renderer
                 .bind(&mut texture)
                 .context("failed binding capture GlesTexture")?;
-            let mut tracker = OutputDamageTracker::new(bounds.size, scale, Transform::Normal);
+            let mut tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
             tracker
                 .render_output(
                     &mut self.renderer,
@@ -316,16 +460,8 @@ impl GpuContext {
 
         let _ = self.renderer.cleanup_texture_cache();
 
-        Ok(Some(RenderedCapture {
-            width: bounds.size.w as u32,
-            height: bounds.size.h as u32,
-            logical_width: f64::from(bounds.size.w) / scale.x,
-            logical_height: f64::from(bounds.size.h) / scale.y,
-            scale: scale.x,
-            origin_x: f64::from(bounds.loc.x) / scale.x,
-            origin_y: f64::from(bounds.loc.y) / scale.y,
-            rgba,
-        }))
+        capture.rgba = rgba;
+        Ok(Some(capture))
     }
 
     pub fn has_dmabuf_export(&self) -> bool {
@@ -384,19 +520,24 @@ impl GpuContext {
 
     fn build_host_elements(
         &mut self,
-        window: &Window,
-        layers: &PopupLayers,
+        scene: &HostScene,
         scale: Scale<f64>,
-        id: u64,
-        ai_cursor: Option<AiCursorOverlay>,
-        pill_pos: (f64, f64),
-        detach_hover_t: f32,
-        ui_scale: f64,
     ) -> Vec<HostRenderElement<GlesRenderer>> {
+        let HostView { pill_pos, detach_hover_t, ui_scale, .. } = scene.view;
+        let (window, id, ai_cursor) = (&scene.window, scene.id, scene.cursor);
         let mut buffers = window.user_data().get_or_insert(WindowOverlays::default).borrow_mut();
         buffers.ensure_pill_buffers(id, ui_scale);
         let mut out: Vec<HostRenderElement<GlesRenderer>> = Vec::new();
         let hover_t = detach_hover_t.clamp(0.0, 1.0);
+        let mut overlay = |buffer: Option<&MemoryRenderBuffer>, pos, alpha, size, kind| {
+            if let Some(buf) = buffer {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    &mut self.renderer, pos, buf, Some(alpha), None, size, kind,
+                ) {
+                    out.push(HostRenderElement::Memory(elem));
+                }
+            }
+        };
 
         // 1. Topmost: persistent floating AI cursor (glowing when active/clicking, muted when parked).
         if let Some(cur) = ai_cursor {
@@ -409,21 +550,10 @@ impl GpuContext {
                     buffers.ai_cursor_parked.as_ref()
                 };
                 // Hotspot is at (10, 10) logical inside the 36x36 (72x72@2x) SDF cursor bitmap.
+                let offset = 10. * f64::from(cur.size) / 36.;
                 let tip_phys =
-                    Point::from((cur.x - 10.0, cur.y - 10.0)).to_physical_precise_round(scale);
-                if let Some(buf) = buf {
-                    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                        &mut self.renderer,
-                        tip_phys,
-                        buf,
-                        Some(cur.alpha.clamp(0.0, 1.0)),
-                        None,
-                        None,
-                        Kind::Cursor,
-                    ) {
-                        out.push(HostRenderElement::Memory(elem));
-                    }
-                }
+                    Point::from((cur.x - offset, cur.y - offset)).to_physical_precise_round(scale);
+                overlay(buf, tip_phys, cur.alpha.clamp(0., 1.), Some((cur.size, cur.size).into()), Kind::Cursor);
             }
         }
 
@@ -438,19 +568,7 @@ impl GpuContext {
             let slide_y = f64::from(1.0 - ease) * (-4.0 * s);
             let tip_y = pill_pos.1 + ph - 3.5 * s + slide_y;
             let tip_phys = Point::from((tip_x, tip_y)).to_physical_precise_round(scale);
-            if let Some(tip_buf) = buffers.detach_tooltip.as_ref() {
-                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                    &mut self.renderer,
-                    tip_phys,
-                    tip_buf,
-                    Some(ease),
-                    None,
-                    None,
-                    Kind::Unspecified,
-                ) {
-                    out.push(HostRenderElement::Memory(elem));
-                }
-            }
+            overlay(buffers.detach_tooltip.as_ref(), tip_phys, ease, None, Kind::Unspecified);
         }
 
         // 3. Draggable minimalist floating compositor pill with soft glow + Detach button.
@@ -462,24 +580,12 @@ impl GpuContext {
             buffers.attach_pill_idle.as_ref()
         };
         let pill_phys = Point::from((pill_pos.0, pill_pos.1)).to_physical_precise_round(scale);
-        if let Some(pill_buf) = pill_buf {
-            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                &mut self.renderer,
-                pill_phys,
-                pill_buf,
-                Some(1.0),
-                None,
-                None,
-                Kind::Unspecified,
-            ) {
-                out.push(HostRenderElement::Memory(elem));
-            }
-        }
+        overlay(pill_buf, pill_phys, 1., None, Kind::Unspecified);
 
         // 4. Underneath: the actual inner Wayland window surfaces & popups.
         let geo = window.geometry();
         let loc = Point::from((-geo.loc.x, -geo.loc.y)).to_physical_precise_round(scale);
-        let surfaces = self.window_elements(window, layers, loc, scale);
+        let surfaces = self.window_elements(window, &scene.layers, loc, scale);
         out.extend(surfaces.into_iter().map(HostRenderElement::Surface));
 
         out
@@ -488,33 +594,17 @@ impl GpuContext {
     /// Zero-copy GPU presentation: renders the window directly into an exported DMA-BUF.
     pub fn render_window_to_dmabuf(
         &mut self,
-        window: &Window,
-        layers: &PopupLayers,
+        scene: HostScene,
         dmabuf: &mut Dmabuf,
-        width: i32,
-        height: i32,
-        scale_f: f64,
-        id: u64,
-        ai_cursor: Option<AiCursorOverlay>,
-        pill_pos: (f64, f64),
-        detach_hover_t: f32,
-        ui_scale: f64,
     ) -> Result<()> {
+        let HostView { width, height, .. } = scene.view;
+        let scale_f = scene.scale;
         if width <= 0 || height <= 0 {
             bail!("invalid DMA-BUF presentation dimensions: {width}x{height}");
         }
         let scale = Scale::from(scale_f);
         let phys_size = Size::<i32, Physical>::from((width, height));
-        let elements = self.build_host_elements(
-            window,
-            layers,
-            scale,
-            id,
-            ai_cursor,
-            pill_pos,
-            detach_hover_t,
-            ui_scale,
-        );
+        let elements = self.build_host_elements(&scene, scale);
 
         {
             let mut target: GlesTarget<'_> = self
@@ -543,18 +633,11 @@ impl GpuContext {
     /// Renders a window at exact `(width, height)` in XRGB8888/ARGB8888 byte order (`[B, G, R, A]`) for host `wl_shm`.
     pub fn render_window_xrgb8(
         &mut self,
-        window: &Window,
-        layers: &PopupLayers,
+        scene: HostScene,
         cache: &mut Option<WindowRenderCache>,
-        width: i32,
-        height: i32,
-        scale_f: f64,
-        id: u64,
-        ai_cursor: Option<AiCursorOverlay>,
-        pill_pos: (f64, f64),
-        detach_hover_t: f32,
-        ui_scale: f64,
     ) -> Result<Vec<u8>> {
+        let HostView { width, height, .. } = scene.view;
+        let scale_f = scene.scale;
         if width <= 0 || height <= 0 {
             bail!("invalid host presentation dimensions: {width}x{height}");
         }
@@ -581,16 +664,7 @@ impl GpuContext {
             });
         }
 
-        let elements = self.build_host_elements(
-            window,
-            layers,
-            scale,
-            id,
-            ai_cursor,
-            pill_pos,
-            detach_hover_t,
-            ui_scale,
-        );
+        let elements = self.build_host_elements(&scene, scale);
 
         let c = cache.as_mut().unwrap();
         let age = if c.has_rendered { 1 } else { 0 };

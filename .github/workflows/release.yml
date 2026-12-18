@@ -38,6 +38,7 @@ jobs:
             libegl-dev \
             libgles2-mesa-dev \
             libgbm-dev \
+            libpixman-1-dev \
             libdrm-dev \
             libudev-dev \
             libinput-dev \

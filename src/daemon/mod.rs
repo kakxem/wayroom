@@ -433,8 +433,13 @@ pub fn run_daemon() -> Result<()> {
     // Inner Wayland client socket accept source.
     loop_handle
         .insert_source(wayland_socket, |stream, _, app: &mut AppData| {
-            if let Err(err) = app.compositor.ensure_gpu() {
-                warn!("lazy GPU init failed on client connect: {err:#}");
+            // Advertise DMA-BUF before the client's initial registry roundtrip
+            // when render nodes are available. On hosts without DRM devices,
+            // plain shm windows can run without loading a software GL stack.
+            if app.compositor.gpu.is_none() && !crate::render::find_render_node_paths().is_empty() {
+                if let Err(err) = app.compositor.ensure_gpu() {
+                    warn!("lazy GPU init failed on client connect: {err:#}");
+                }
             }
             let client = Arc::new(InnerClientData::default());
             app.compositor.clients.push(Arc::downgrade(&client));

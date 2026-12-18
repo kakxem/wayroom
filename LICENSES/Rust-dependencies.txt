@@ -205,8 +205,11 @@ limitations under the License.
 
 
 Apache License 2.0
+- ab_glyph 0.2.33
+- ab_glyph_rasterizer 0.1.10
 - gl_generator 0.14.0
 - khronos_api 3.1.0
+- owned_ttf_parser 0.25.3
 Apache License
 Version 2.0, January 2004
 http://www.apache.org/licenses/
@@ -820,7 +823,6 @@ DEALINGS IN THE SOFTWARE.
 
 
 MIT License
-- hashbrown 0.15.5
 - hashbrown 0.17.2
 Copyright (c) 2016 Amanieu d'Antras
 
@@ -2190,31 +2192,6 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 
 MIT License
-- fontdue 0.9.5
-MIT License
-
-Copyright (c) 2019 Joe C (mooman219)
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-
-MIT License
 - rgb 0.8.53
 MIT License
 
@@ -2328,30 +2305,6 @@ SOFTWARE.
 
 
 MIT License
-- core_maths 0.1.1
-MIT License
-
-Copyright (c) 2024 Robert Bastian
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-MIT License
 - wayroom 0.1.0
 MIT License
 
@@ -2379,7 +2332,8 @@ SOFTWARE.
 MIT License
 - drm-fourcc 2.2.0
 - gbm-sys 0.4.0
-- libm 0.2.16
+- pixman-sys 0.1.0
+- pixman 0.2.1
 - profiling-procmacros 1.0.18
 - profiling 1.0.18
 MIT License
@@ -2607,6 +2561,7 @@ MIT License
 - linux-raw-sys 0.9.4
 - once_cell 1.21.4
 - ordered-stream 0.2.0
+- paste 1.0.15
 - pin-project-lite 0.2.19
 - polling 3.12.0
 - portable-atomic 1.15.0
@@ -2623,37 +2578,12 @@ MIT License
 - serde_repr 0.1.21
 - syn 2.0.119
 - syn 3.0.10
+- thiserror-impl 1.0.69
 - thiserror-impl 2.0.21
+- thiserror 1.0.69
 - thiserror 2.0.21
 - unicode-ident 1.0.27
 - zmij 1.0.23
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
-MIT License
-- allocator-api2 0.2.22
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the
@@ -3283,7 +3213,6 @@ the following restrictions:
 
 
 zlib License
-- foldhash 0.1.5
 - foldhash 0.2.0
 Copyright (c) 2024 Orson Peters
 

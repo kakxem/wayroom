@@ -574,10 +574,10 @@ impl AppData {
     fn try_redraw_attached_dmabuf(
         &mut self,
         id: u64,
-        phys_w: i32,
-        phys_h: i32,
+        view: crate::render::HostView,
         scale: i32,
     ) -> Option<bool> {
+        let (phys_w, phys_h) = (view.width, view.height);
         let has_dmabuf = self.compositor.ensure_gpu().is_ok_and(|g| g.has_dmabuf_export());
         let (dmabuf_mgr, host_mods, need_realloc, dmabuf_disabled) = {
             let host = self.host.as_ref()?;
@@ -685,28 +685,8 @@ impl AppData {
             return Some(false);
         };
 
-        let (mut dmabuf, pill_pos, detach_hover_t, ui_scale) = {
-            let host = self.host.as_ref()?;
-            let ui_scale = host.adaptive_ui_scale();
-            let att = host.attached.get(&id)?;
-            (
-                att.dmabuf_slots.get(slot_idx)?.dmabuf.clone(),
-                att.effective_pill_pos(ui_scale),
-                att.detach_hover_t,
-                ui_scale,
-            )
-        };
-
-        if let Err(err) = self.compositor.render_attached_window_dmabuf(
-            id,
-            &mut dmabuf,
-            phys_w,
-            phys_h,
-            pill_pos,
-            detach_hover_t,
-            ui_scale,
-        )
-        {
+        let mut dmabuf = self.host.as_ref()?.attached.get(&id)?.dmabuf_slots.get(slot_idx)?.dmabuf.clone();
+        if let Err(err) = self.compositor.render_attached_window_dmabuf(id, view, &mut dmabuf) {
             warn!(
                 id,
                 "DMA-BUF GPU render failed, falling back to SHM: {err:#}"
@@ -761,43 +741,24 @@ impl AppData {
                     }
                 }
             }
-            let (width, height, scale) = {
-                let Some(att) = self.host.as_ref().and_then(|h| h.attached.get(&id)) else {
-                    continue;
-                };
-                (att.width.max(1), att.height.max(1), att.scale.max(1))
+            let Some(host) = self.host.as_ref() else { continue };
+            let Some(att) = host.attached.get(&id) else { continue };
+            let scale = att.scale.max(1);
+            let phys_w = (att.width.max(1) * scale).max(1);
+            let phys_h = (att.height.max(1) * scale).max(1);
+            let ui_scale = host.adaptive_ui_scale();
+            let view = crate::render::HostView {
+                width: phys_w,
+                height: phys_h,
+                pill_pos: att.effective_pill_pos(ui_scale),
+                detach_hover_t: att.detach_hover_t,
+                ui_scale,
             };
-            let phys_w = (width * scale).max(1);
-            let phys_h = (height * scale).max(1);
-
-            if self
-                .try_redraw_attached_dmabuf(id, phys_w, phys_h, scale)
-                .is_some()
-            {
+            if self.try_redraw_attached_dmabuf(id, view, scale).is_some() {
                 continue;
             }
 
-            let (pill_pos, detach_hover_t, ui_scale) = self
-                .host
-                .as_ref()
-                .map(|h| {
-                    let s = h.adaptive_ui_scale();
-                    let (p, dh) = h
-                        .attached
-                        .get(&id)
-                        .map(|att| (att.effective_pill_pos(s), att.detach_hover_t))
-                        .unwrap_or(((0.0, 6.0), 0.0));
-                    (p, dh, s)
-                })
-                .unwrap_or(((0.0, 6.0), 0.0, 1.0));
-            let pixels = match self.compositor.render_attached_window_xrgb8(
-                id,
-                phys_w,
-                phys_h,
-                pill_pos,
-                detach_hover_t,
-                ui_scale,
-            ) {
+            let pixels = match self.compositor.render_attached_window_xrgb8(id, view) {
                 Ok(px) => px,
                 Err(err) => {
                     debug!("failed rendering attached window {id}: {err}");

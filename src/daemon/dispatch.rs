@@ -224,7 +224,7 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
             if app.compositor.find_window(id).is_none() {
                 return Ok(IpcData::FramePending);
             }
-            let Some(mut frame) = app.compositor.capture_window(id)? else {
+            let Some(mut frame) = app.compositor.sample_window(id, crate::protocol::CaptureSize::Native)? else {
                 return Ok(IpcData::FramePending);
             };
             let header = if overlays.no_title && overlays.no_cursor && overlays.no_actions {
@@ -233,23 +233,23 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
                 let win = app.compositor.find_window(id).context("recording window closed")?;
                 let info = win.info(false, &app.compositor.display_handle);
                 let cursor = win.ai_cursor_overlay();
-                let mut action = if overlays.no_actions { None } else { win.recent_action() };
+                let action = if overlays.no_actions { None } else { win.recent_action() };
                 let anchor = cursor.map(|c| (c.x, c.y)).or_else(|| {
                     overlays.no_title.then_some((frame.origin_x + frame.logical_width / 2., frame.origin_y))
                 });
-                if let (Some(c), Some(label)) = (anchor, action) {
-                    let alpha = win.action_alpha();
-                    if crate::render::annotate_action(&mut frame, c, &info, label, alpha) {
-                        action = None;
-                    }
-                }
-                if !overlays.no_cursor {
-                    crate::render::annotate(id, &mut frame, cursor);
-                }
+                let mut cache = crate::render::OverlayCache::default();
+                let mut target = crate::render::OverlayTarget {
+                    width: frame.width, height: frame.height, rgba: &mut frame.rgba,
+                    origin_x: frame.origin_x, origin_y: frame.origin_y, scale: frame.scale,
+                };
+                let action = cache.draw_indicators(
+                    &mut target, &info, cursor.filter(|_| !overlays.no_cursor),
+                    anchor, action.map(|label| (label, win.action_alpha())), &mut Vec::new(),
+                );
                 if overlays.no_title {
                     Vec::new()
                 } else {
-                    crate::render::recording_header(frame.width as usize, &info, action)
+                    cache.header(frame.width, &info, action).to_vec()
                 }
             };
             let rows = header.len() / (frame.width as usize * 4);
@@ -420,19 +420,13 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
             }))
         }
         IpcRequest::CaptureWindow { id, path, max_dim } => {
-            let cap = app.compositor.capture_window(id)?
+            let cap = app.compositor.capture_window(id, max_dim)?
                 .context("window has no renderable elements yet")?;
-            let (img_w, img_h) = write_png_rgba8(
-                Path::new(&path),
-                cap.width,
-                cap.height,
-                &cap.rgba,
-                max_dim,
-            )?;
+            write_png_rgba8(Path::new(&path), cap.width, cap.height, &cap.rgba)?;
             Ok(IpcData::Capture(crate::protocol::CaptureResult {
                 path,
-                width: img_w,
-                height: img_h,
+                width: cap.width,
+                height: cap.height,
                 logical_width: cap.logical_width,
                 logical_height: cap.logical_height,
                 scale: cap.scale,

@@ -1,3 +1,5 @@
+use super::pixels::Rect;
+use ab_glyph::{point, Font, FontVec};
 use std::path::PathBuf;
 
 use smithay::backend::allocator::Fourcc;
@@ -58,6 +60,39 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Accumulate layers in straight RGBA and premultiply once on output.
+#[derive(Default)]
+struct Layers {
+    rgb: [f32; 3],
+    alpha: f32,
+}
+
+impl Layers {
+    fn over(&mut self, r: f32, g: f32, b: f32, alpha: f32) {
+        let a = alpha.clamp(0., 1.);
+        if a <= 1e-4 {
+            return;
+        }
+        let total = a + self.alpha * (1. - a);
+        for (dst, src) in self.rgb.iter_mut().zip([r, g, b]) {
+            *dst = (src * a + *dst * self.alpha * (1. - a)) / total;
+        }
+        self.alpha = total;
+    }
+
+    fn pixel(self) -> [u8; 4] {
+        let [r, g, b] = self.rgb;
+        [r, g, b, 255.].map(|v| (v * self.alpha.clamp(0., 1.)).round() as u8)
+    }
+}
+
+fn blend_pixel(dst: &mut [u8], src: &[u8], opacity: f32) {
+    let inv = 1. - opacity * src[3] as f32 / 255.;
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = (*d as f32 * inv + *s as f32 * opacity).round() as u8;
+    }
+}
+
 /// Builds a crisp 72x72 (@2x => 36x36 logical) premultiplied ABGR8888 (RGBA byte order)
 /// minimalist rounded-dart AI cursor with smooth SDF anti-aliasing and a futuristic soft glow.
 /// The logical pointer tip (hotspot) is at `(10.0, 10.0)`.
@@ -89,25 +124,7 @@ fn build_ai_cursor_rgba(id: u64, active: bool, clicking: bool) -> Vec<u8> {
             // Rounded dart SDF (negative inside, 0 on smooth rounded perimeter, positive outside).
             let d = sd_polygon(lx, ly, &poly) - CORNER_R;
 
-            // Layer accumulation in straight RGBA, then premultiply at end.
-            let mut out_r = 0.0f32;
-            let mut out_g = 0.0f32;
-            let mut out_b = 0.0f32;
-            let mut out_a = 0.0f32;
-
-            let mut over = |sr: f32, sg: f32, sb: f32, sa: f32| {
-                let sa = sa.clamp(0.0, 1.0);
-                if sa <= 1e-4 {
-                    return;
-                }
-                let new_a = sa + out_a * (1.0 - sa);
-                if new_a > 1e-4 {
-                    out_r = (sr * sa + out_r * out_a * (1.0 - sa)) / new_a;
-                    out_g = (sg * sa + out_g * out_a * (1.0 - sa)) / new_a;
-                    out_b = (sb * sa + out_b * out_a * (1.0 - sa)) / new_a;
-                    out_a = new_a;
-                }
-            };
+            let mut layers = Layers::default();
 
             // 1. Ambient glow when active/clicking, or subtle neutral drop shadow when parked/idle.
             if d > -1.0 {
@@ -116,11 +133,11 @@ fn build_ai_cursor_rgba(id: u64, active: bool, clicking: bool) -> Vec<u8> {
                     let sigma = if clicking { 4.8 } else { 3.6 };
                     let glow_strength = if clicking { 0.72 } else { 0.52 };
                     let glow_a = glow_strength * (-((gd / sigma).powi(2))).exp();
-                    over(r, g, b, glow_a);
+                    layers.over(r, g, b, glow_a);
                 } else {
                     // Subtle soft neutral shadow (no neon glow) when parked
                     let sh_a = 0.26 * (-((gd / 2.2).powi(2))).exp();
-                    over(10.0, 14.0, 22.0, sh_a);
+                    layers.over(10.0, 14.0, 22.0, sh_a);
                 }
             }
 
@@ -128,7 +145,7 @@ fn build_ai_cursor_rgba(id: u64, active: bool, clicking: bool) -> Vec<u8> {
             if clicking {
                 let tip_dist = ((lx - TIP_X).powi(2) + (ly - TIP_Y).powi(2)).sqrt();
                 let ring = (-(tip_dist - 6.8).powi(2) / (2.0 * 1.15 * 1.15)).exp();
-                over(r, g, b, ring * 0.85);
+                layers.over(r, g, b, ring * 0.85);
             }
 
             // 3. Anti-aliased luminous rim + sleek dark minimalist body (muted slate when parked).
@@ -157,15 +174,11 @@ fn build_ai_cursor_rgba(id: u64, active: bool, clicking: bool) -> Vec<u8> {
                 let cr = base_r * (1.0 - rim_t) + rim_r * rim_t;
                 let cg = base_g * (1.0 - rim_t) + rim_g * rim_t;
                 let cb = base_b * (1.0 - rim_t) + rim_b * rim_t;
-                over(cr, cg, cb, body_cov);
+                layers.over(cr, cg, cb, body_cov);
             }
 
             let idx = (y * W + x) * 4;
-            let a = out_a.clamp(0.0, 1.0);
-            data[idx] = (out_r * a).round().clamp(0.0, 255.0) as u8;
-            data[idx + 1] = (out_g * a).round().clamp(0.0, 255.0) as u8;
-            data[idx + 2] = (out_b * a).round().clamp(0.0, 255.0) as u8;
-            data[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            data[idx..idx + 4].copy_from_slice(&layers.pixel());
         }
     }
 
@@ -204,48 +217,67 @@ fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Finds the system sans-serif UI font path once and loads it transiently so parsed TrueType
-/// tables are freed immediately after rasterization (zero permanent font RAM overhead).
-fn load_system_sans_font() -> Option<fontdue::Font> {
-    static FONT_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    let path = FONT_PATH.get_or_init(|| {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        for pattern in [
+// Keep the font file and rasterize only glyphs that appear on screen.
+// The UI uses pixels per em, while ab_glyph scales by ascent minus descent.
+struct UiFont {
+    face: FontVec,
+    units: f32,
+}
+
+impl UiFont {
+    fn load() -> Option<Self> {
+        let fonts = [
             "sans-serif:weight=medium",
             "sans-serif:weight=regular",
             "sans-serif",
-        ] {
-            if let Ok(out) = std::process::Command::new("fc-match")
+        ]
+        .into_iter()
+        .filter_map(|pattern| {
+            let output = std::process::Command::new("fc-match")
                 .args(["-f", "%{file}", pattern])
                 .output()
-            {
-                if out.status.success() {
-                    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !p.is_empty() {
-                        candidates.push(PathBuf::from(p));
-                    }
-                }
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+        })
+        .chain(
+            [
+                "/usr/share/fonts/noto/NotoSans-Medium.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/cantarell/Cantarell-Regular.otf",
+            ]
+            .map(PathBuf::from),
+        )
+        .chain(std::env::var_os("WAYROOM_FALLBACK_FONT").map(PathBuf::from));
+        for path in fonts {
+            let Some(face) = std::fs::read(&path)
+                .ok()
+                .and_then(|b| FontVec::try_from_vec(b).ok())
+            else {
+                continue;
+            };
+            let Some(units) = face.units_per_em() else {
+                continue;
+            };
+            if units > 0. && face.height_unscaled() > 0. {
+                return Some(Self { face, units });
             }
         }
-        for fallback in [
-            "/usr/share/fonts/noto/NotoSans-Medium.ttf",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/cantarell/Cantarell-Regular.otf",
-        ] {
-            candidates.push(PathBuf::from(fallback));
-        }
-        candidates.extend(std::env::var_os("WAYROOM_FALLBACK_FONT").map(PathBuf::from));
-        candidates.into_iter().find(|p| p.is_file())
-    });
-    let bytes = std::fs::read(path.as_ref()?).ok()?;
-    fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
+        None
+    }
+
+    fn advance(&self, c: char, px: f32) -> f32 {
+        self.face.h_advance_unscaled(self.face.glyph_id(c)) * (px / self.units)
+    }
 }
 
-fn ui_font() -> Option<&'static fontdue::Font> {
-    static FONT: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
-    FONT.get_or_init(load_system_sans_font).as_ref()
+fn ui_font() -> Option<&'static UiFont> {
+    static FONT: std::sync::OnceLock<Option<UiFont>> = std::sync::OnceLock::new();
+    FONT.get_or_init(UiFont::load).as_ref()
 }
 
 /// Draws smooth anti-aliased TrueType text centered horizontally inside a premultiplied RGBA8888 buffer.
@@ -262,45 +294,30 @@ fn draw_smooth_text_rgba(
     let Some(font) = ui_font() else {
         return false;
     };
-    let glyphs: Vec<(fontdue::Metrics, Vec<u8>)> = text
-        .chars()
-        .map(|ch| font.rasterize(ch, px_size))
-        .collect();
-    let total_w: f32 = glyphs.iter().map(|(m, _)| m.advance_width).sum();
+    let total_w: f32 = text.chars().map(|c| font.advance(c, px_size)).sum();
     let mut pen_x = center_x - total_w * 0.5;
+    let scale = px_size * font.face.height_unscaled() / font.units;
     let (cr, cg, cb, ca_mul) = color;
-
-    for (metrics, bitmap) in glyphs {
-        let gx0 = (pen_x + metrics.xmin as f32).round() as i32;
-        let gy0 = (baseline_y - metrics.height as f32 - metrics.ymin as f32).round() as i32;
-        for gy in 0..metrics.height {
-            let py = gy0 + gy as i32;
-            if py < 0 || py >= buf_h as i32 {
-                continue;
+    for c in text.chars() {
+        let origin = point(pen_x.round(), baseline_y.round());
+        pen_x += font.advance(c, px_size);
+        let glyph = font.face.glyph_id(c).with_scale_and_position(scale, origin);
+        let Some(glyph) = font.face.outline_glyph(glyph) else {
+            continue;
+        };
+        let corner = glyph.px_bounds().min;
+        glyph.draw(|x, y, coverage| {
+            let x = corner.x as i32 + x as i32;
+            let y = corner.y as i32 + y as i32;
+            if x < 0 || y < 0 || x >= buf_w as i32 || y >= buf_h as i32 {
+                return;
             }
-            for gx in 0..metrics.width {
-                let px = gx0 + gx as i32;
-                if px < 0 || px >= buf_w as i32 {
-                    continue;
-                }
-                let cov = (bitmap[gy * metrics.width + gx] as f32 / 255.0) * ca_mul;
-                if cov <= 1e-4 {
-                    continue;
-                }
-                let idx = (py as usize * buf_w + px as usize) * 4;
-                let dst_a = data[idx + 3] as f32 / 255.0;
-                let inv = 1.0 - cov;
-                let out_r = cr * cov + (data[idx] as f32) * inv;
-                let out_g = cg * cov + (data[idx + 1] as f32) * inv;
-                let out_b = cb * cov + (data[idx + 2] as f32) * inv;
-                let out_a = cov + dst_a * inv;
-                data[idx] = out_r.round().clamp(0.0, 255.0) as u8;
-                data[idx + 1] = out_g.round().clamp(0.0, 255.0) as u8;
-                data[idx + 2] = out_b.round().clamp(0.0, 255.0) as u8;
-                data[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            let alpha = coverage.min(1.) * ca_mul;
+            let i = (y as usize * buf_w + x as usize) * 4;
+            for (dst, src) in data[i..i + 4].iter_mut().zip([cr, cg, cb, 255.]) {
+                *dst = (src * alpha + f32::from(*dst) * (1. - alpha)).round() as u8;
             }
-        }
-        pen_x += metrics.advance_width;
+        });
     }
     true
 }
@@ -420,36 +437,19 @@ fn pill_pixel(px: f32, py: f32, s: f32, half_w: f32, kind: Pill, style: PillStyl
     let radius = half_h;
     let d_pill = sd_rounded_box(px, py, half_w, half_h, radius) * s;
 
-    let mut out_r = 0.0f32;
-    let mut out_g = 0.0f32;
-    let mut out_b = 0.0f32;
-    let mut out_a = 0.0f32;
-
-    let mut over = |sr: f32, sg: f32, sb: f32, sa: f32| {
-        let sa = sa.clamp(0.0, 1.0);
-        if sa <= 1e-4 {
-            return;
-        }
-        let new_a = sa + out_a * (1.0 - sa);
-        if new_a > 1e-4 {
-            out_r = (sr * sa + out_r * out_a * (1.0 - sa)) / new_a;
-            out_g = (sg * sa + out_g * out_a * (1.0 - sa)) / new_a;
-            out_b = (sb * sa + out_b * out_a * (1.0 - sa)) / new_a;
-            out_a = new_a;
-        }
-    };
+    let mut layers = Layers::default();
 
     // 1. Soft diffused outer glow + subtle drop shadow for depth
     if d_pill > -0.5 {
         let gd = d_pill.max(0.0);
         let shadow_d = sd_rounded_box(px, py - 1.2, half_w, half_h, radius).max(0.0) * s;
         let shadow_a = 0.28 * (-((shadow_d / (3.2 * s)).powi(2))).exp();
-        over(4.0, 6.0, 14.0, shadow_a);
+        layers.over(4.0, 6.0, 14.0, shadow_a);
 
         let [gr, gg, gb] = style.glow.map(f32::from);
         let (strength, sigma) = if active { (0.48, 3.9 * s) } else { (0.30, 3.5 * s) };
         let glow_a = strength * (-((gd / sigma).powi(2))).exp();
-        over(gr, gg, gb, glow_a);
+        layers.over(gr, gg, gb, glow_a);
     }
 
     // 2. Sleek smoked-glass capsule with subtle top specular sheen + hairline border
@@ -461,7 +461,7 @@ fn pill_pixel(px: f32, py: f32, s: f32, half_w: f32, kind: Pill, style: PillStyl
         } else {
             (17.0, 20.0, 30.0, 0.86)
         };
-        over(
+        layers.over(
             bg_r + 255.0 * top_sheen,
             bg_g + 255.0 * top_sheen,
             bg_b + 255.0 * top_sheen,
@@ -473,7 +473,7 @@ fn pill_pixel(px: f32, py: f32, s: f32, half_w: f32, kind: Pill, style: PillStyl
         if rim_t > 1e-4 {
             let [rim_r, rim_g, rim_b] = style.rim.map(f32::from);
             let rim_a = if active { 0.55 } else { 0.22 };
-            over(rim_r, rim_g, rim_b, rim_t * rim_a);
+            layers.over(rim_r, rim_g, rim_b, rim_t * rim_a);
         }
 
         if !matches!(kind, Pill::Action) {
@@ -481,14 +481,14 @@ fn pill_pixel(px: f32, py: f32, s: f32, half_w: f32, kind: Pill, style: PillStyl
             let dot_glow =
                 (-((dot_d / (3.4 * s)).powi(2))).exp() * if active { 0.55 } else { 0.28 };
             let [dr, dg, db] = style.accent.map(f32::from);
-            over(dr, dg, db, dot_glow);
+            layers.over(dr, dg, db, dot_glow);
             let dot_cov = 1.0 - smoothstep(1.9 * s, 2.45 * s, dot_d);
-            over(dr, dg, db, dot_cov);
+            layers.over(dr, dg, db, dot_cov);
         }
         if matches!(kind, Pill::Attached { .. }) {
             let div_d = (sd_segment(px - half_w + DIVIDER_MARGIN as f32 - 7., py, 0., -4.6, 0., 4.6) - 0.32) * s;
             let div_cov = 1.0 - smoothstep(-0.2, 0.35, div_d);
-            over(255.0, 255.0, 255.0, div_cov * 0.24);
+            layers.over(255.0, 255.0, 255.0, div_cov * 0.24);
         }
         if matches!(kind, Pill::Attached { hovered: true }) {
             let bx = px - half_w + DETACH_MARGIN as f32 - 7.;
@@ -497,15 +497,14 @@ fn pill_pixel(px: f32, py: f32, s: f32, half_w: f32, kind: Pill, style: PillStyl
             let btn_d = ((bx * bx + by * by).sqrt() - btn_r) * s;
             let btn_cov = 1.0 - smoothstep(-0.35, 0.35, btn_d);
             if btn_cov > 1e-4 {
-                over(255.0, 255.0, 255.0, btn_cov * 0.16);
+                layers.over(255.0, 255.0, 255.0, btn_cov * 0.16);
                 let btn_rim = smoothstep(-0.75 * s, -0.15, btn_d) * btn_cov;
-                over(255.0, 255.0, 255.0, btn_rim * 0.18);
+                layers.over(255.0, 255.0, 255.0, btn_rim * 0.18);
             }
         }
     }
 
-    let a = out_a.clamp(0., 1.);
-    [out_r, out_g, out_b, 255.].map(|v| (v * a).round() as u8)
+    layers.pixel()
 }
 
 fn build_attach_pill_rgba(id: u64, active: bool, detach_hovered: bool, ui_scale: f64) -> (Vec<u8>, i32, i32) {
@@ -600,50 +599,29 @@ pub(super) fn build_detach_tooltip_buffer(ui_scale: f64) -> MemoryRenderBuffer {
             let h_mix = (0.5 + 0.5 * (d_caret - d_box) / k).clamp(0.0, 1.0);
             let d = d_caret * (1.0 - h_mix) + d_box * h_mix - k * h_mix * (1.0 - h_mix);
 
-            let mut out_r = 0.0f32;
-            let mut out_g = 0.0f32;
-            let mut out_b = 0.0f32;
-            let mut out_a = 0.0f32;
-
-            let mut over = |sr: f32, sg: f32, sb: f32, sa: f32| {
-                let sa = sa.clamp(0.0, 1.0);
-                if sa <= 1e-4 {
-                    return;
-                }
-                let new_a = sa + out_a * (1.0 - sa);
-                if new_a > 1e-4 {
-                    out_r = (sr * sa + out_r * out_a * (1.0 - sa)) / new_a;
-                    out_g = (sg * sa + out_g * out_a * (1.0 - sa)) / new_a;
-                    out_b = (sb * sa + out_b * out_a * (1.0 - sa)) / new_a;
-                    out_a = new_a;
-                }
-            };
+            let mut layers = Layers::default();
 
             // Soft diffused drop shadow underneath
             let d_sh = sd_rounded_box(lx - cx, ly - (box_cy + 1.8 * s), hw, hh, radius).max(0.0);
             let sh_a = 0.36 * (-((d_sh / (3.8 * s)).powi(2))).exp();
-            over(4.0, 6.0, 14.0, sh_a);
+            layers.over(4.0, 6.0, 14.0, sh_a);
 
             // Smoked dark glass body + subtle top sheen + hairline border
             let cov = 1.0 - smoothstep(-0.35, 0.35, d);
             if cov > 1e-4 {
                 let sheen = ((1.0 - ((ly - (box_cy - hh)) / (hh * 1.4)).clamp(0.0, 1.0)).powi(2)) * 0.06;
-                over(
+                layers.over(
                     18.0 + 255.0 * sheen,
                     22.0 + 255.0 * sheen,
                     33.0 + 255.0 * sheen,
                     cov * 0.92,
                 );
                 let rim = smoothstep(-0.85 * s, -0.15, d) * cov;
-                over(255.0, 255.0, 255.0, rim * 0.16);
+                layers.over(255.0, 255.0, 255.0, rim * 0.16);
             }
 
             let idx = (y * w + x) * 4;
-            let a = out_a.clamp(0.0, 1.0);
-            data[idx] = (out_r * a).round().clamp(0.0, 255.0) as u8;
-            data[idx + 1] = (out_g * a).round().clamp(0.0, 255.0) as u8;
-            data[idx + 2] = (out_b * a).round().clamp(0.0, 255.0) as u8;
-            data[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            data[idx..idx + 4].copy_from_slice(&layers.pixel());
         }
     }
 
@@ -676,19 +654,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn action_badge_flips_only_when_it_no_longer_fits_below() {
+    fn action_badge_flips_vertically_and_clamps_at_horizontal_edges() {
         let size = (120, 30);
         let bounds = (500, 300);
-        assert_eq!(badge_position((250, 100), size, bounds), (190, 110));
-        assert_eq!(badge_position((250, 260), size, bounds), (190, 270));
-        assert_eq!(badge_position((250, 261), size, bounds), (190, 231));
-        assert_eq!(badge_position((250, 299), size, bounds), (190, 269));
-    }
-
-    #[test]
-    fn action_badge_clamps_only_at_horizontal_edges() {
-        let size = (120, 30);
-        let bounds = (500, 300);
+        for (y, top) in [(100, 110), (260, 270), (261, 231), (299, 269)] {
+            assert_eq!(badge_position((250, y), size, bounds), (190, top));
+        }
         for x in 0..500 {
             let (left, top) = badge_position((x, 100), size, bounds);
             assert_eq!(top, 110);
@@ -713,7 +684,7 @@ mod tests {
                 let mut pixels = vec![0; 480 * 128 * 4];
                 let accent = style.accent;
                 draw_action(&mut pixels, 480, 128, label, 4., 240., font, accent);
-                assert!(pixels.chunks_exact(4).any(|p| p[..3] == accent && p[3] == 255), "{label}: {accent:?}");
+                assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[..3] == accent && p[3] == 255), "{label}: {accent:?}");
             }
         }
     }
@@ -733,16 +704,19 @@ mod tests {
         for action in ["Left click", "Right click", "Middle click", "Typing", "Scroll", "Drag", "Ctrl + C"] {
             let frame = recording_header(1020, &win, Some(action));
             assert_eq!(frame.len(), idle.len());
-            for (a, b) in frame.chunks_exact(4080).zip(idle.chunks_exact(4080)) {
+            for (a, b) in frame.as_chunks::<4080>().0.iter().zip(idle.as_chunks::<4080>().0.iter()) {
                 assert_eq!(&a[..770 * 4], &b[..770 * 4]);
             }
-            let icon: Vec<_> = frame.chunks_exact(4080)
+            let icon: Vec<_> = frame.as_chunks::<4080>().0.iter()
                 .flat_map(|row| row[810 * 4..838 * 4].iter().copied()).collect();
             icons.insert(icon);
         }
         assert_eq!(icons.len(), 6);
     }
 
+    fn alpha_sum(image: &[u8]) -> u64 {
+        image.as_chunks::<4>().0.iter().map(|p| u64::from(p[3])).sum()
+    }
 
     #[test]
     fn ai_cursor_bitmap_renders_visible_pixels_and_click_ring() {
@@ -752,21 +726,11 @@ mod tests {
         assert_ne!(click, build_ai_cursor_rgba(2, true, true));
         assert_eq!(click, build_ai_cursor_rgba(9, true, true));
         assert_eq!(idle.len(), 72 * 72 * 4);
-        let parked_energy: u64 = parked.chunks_exact(4).map(|p| u64::from(p[3])).sum();
-        let idle_opaque = idle.chunks_exact(4).filter(|p| p[3] > 200).count();
-        let idle_glow = idle.chunks_exact(4).filter(|p| p[3] > 10 && p[3] <= 200).count();
-        let click_energy: u64 = click.chunks_exact(4).map(|p| u64::from(p[3])).sum();
-        let idle_energy: u64 = idle.chunks_exact(4).map(|p| u64::from(p[3])).sum();
-        assert!(idle_opaque > 200, "expected solid rounded dart pixels, got {idle_opaque}");
-        assert!(idle_glow > 200, "expected smooth outer glow pixels, got {idle_glow}");
-        assert!(
-            idle_energy > parked_energy,
-            "expected active cursor glow to exceed parked state ({idle_energy} vs {parked_energy})"
-        );
-        assert!(
-            click_energy > idle_energy,
-            "expected click ring to add glow energy ({click_energy} vs {idle_energy})"
-        );
+        let pixels = idle.as_chunks::<4>().0;
+        assert!(pixels.iter().filter(|p| p[3] > 200).count() > 200, "solid cursor");
+        assert!(pixels.iter().filter(|p| (11..=200).contains(&p[3])).count() > 200, "cursor glow");
+        assert!(alpha_sum(&idle) > alpha_sum(&parked));
+        assert!(alpha_sum(&click) > alpha_sum(&idle));
     }
 
     #[test]
@@ -778,13 +742,8 @@ mod tests {
         assert_ne!(idle, second);
         assert!(attach_pill_logical_size(10, 1.).0 > attach_pill_logical_size(9, 1.).0);
         assert!(w4k > w1 && h4k > h1, "4K pill should be larger than 1080p pill");
-        let idle_energy: u64 = idle.chunks_exact(4).map(|p| u64::from(p[3])).sum();
-        let active_energy: u64 = active.chunks_exact(4).map(|p| u64::from(p[3])).sum();
-        assert!(idle_energy > 150_000, "expected visible pill pixels");
-        assert!(
-            active_energy > idle_energy,
-            "expected active pill glow to increase energy ({active_energy} vs {idle_energy})"
-        );
+        assert!(alpha_sum(&idle) > 150_000);
+        assert!(alpha_sum(&active) > alpha_sum(&idle));
     }
 }
 
@@ -792,7 +751,7 @@ fn action_icon(label: &str) -> &'static str {
     match label {
         "Left click" => include_str!("../../assets/icons/left-click.svg"),
         "Right click" => include_str!("../../assets/icons/right-click.svg"),
-        "Drag" => include_str!("../../assets/icons/drag.svg"),
+        "Drag" | "Left held" | "Right held" | "Middle held" | "Button held" => include_str!("../../assets/icons/drag.svg"),
         "Scroll" => include_str!("../../assets/icons/scroll.svg"),
         s if s.ends_with(" click") => include_str!("../../assets/icons/mouse.svg"),
         _ => include_str!("../../assets/icons/keyboard.svg"),
@@ -806,7 +765,7 @@ fn draw_action(
     label: &str,
     scale: f32,
     action_x: f32,
-    font: &fontdue::Font,
+    font: &UiFont,
     accent: [u8; 3],
 ) {
     let [r, g, b] = accent;
@@ -823,7 +782,7 @@ fn draw_action(
     );
     let width: f32 = label
         .chars()
-        .map(|c| font.metrics(c, 9.).advance_width)
+        .map(|c| font.advance(c, 9.))
         .sum();
     let size = 9. * (68. / width).min(1.);
     draw_smooth_text_rgba(
@@ -852,55 +811,176 @@ fn badge_position(
     (left as usize, top.clamp(0, bounds.1 - h) as usize)
 }
 
-pub(crate) fn annotate_action(
-    frame: &mut super::RenderedCapture,
-    anchor: (f64, f64),
-    win: &crate::protocol::WindowInfo,
-    label: &str,
-    alpha: f32,
-) -> bool {
-    let Some(font) = ui_font() else {
-        return false;
-    };
-    let scale = frame.width as f32 / 510.;
-    let w = (120. * scale).round() as usize;
-    let h = (32. * scale).round() as usize;
-    if frame.width < 240 || h > frame.height as usize {
-        return false;
-    }
-    let mut bar = vec![0u8; w * h * 4];
-    let style = window_palette(win.id);
-    let action_x = w as f32 * 0.5;
-    for (i, pixel) in bar.chunks_exact_mut(4).enumerate() {
-        let x = ((i % w) as f32 + 0.5 - action_x) / scale;
-        let y = ((i / w) as f32 + 0.5 - h as f32 * 0.5) / scale;
-        pixel.copy_from_slice(&pill_pixel(x, y, scale, 52., Pill::Action, style));
-    }
-    draw_action(&mut bar, w, h, label, scale, action_x, font, style.accent);
+pub(crate) struct OverlayTarget<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub scale: f64,
+    pub rgba: &'a mut [u8],
+}
 
-    let x = ((anchor.0 - frame.origin_x) * frame.scale).round() as i32;
-    let y = ((anchor.1 - frame.origin_y) * frame.scale).round() as i32;
-    let (left, top) = badge_position(
-        (x, y),
-        (w as i32, h as i32),
-        (frame.width as i32, frame.height as i32),
-    );
-    for (i, pixel) in bar.chunks_exact(4).enumerate() {
-        let idx = ((top + i / w) * frame.width as usize + left + i % w) * 4;
-        let inv = 1. - alpha * pixel[3] as f32 / 255.;
-        for (dst, src) in frame.rgba[idx..idx + 4].iter_mut().zip(pixel) {
-            *dst = (*dst as f32 * inv + *src as f32 * alpha).round() as u8;
-        }
+type HeaderKey = (u32, u64, String, String, Option<String>);
+type Cached<K> = Option<(K, Vec<u8>)>;
+
+// Position and opacity change much more often than the artwork. Retain
+// only the last rasterized item of each kind, local to this recording.
+#[derive(Default)]
+pub(crate) struct OverlayCache {
+    header: Cached<HeaderKey>,
+    action: Cached<(u32, u64, String)>,
+    cursor: Cached<(u64, bool, bool)>,
+}
+
+fn cached<K: PartialEq>(entry: &mut Cached<K>, key: K, draw: impl FnOnce() -> Vec<u8>) -> &[u8] {
+    if entry.as_ref().is_none_or(|(old, _)| old != &key) {
+        *entry = Some((key, draw()));
     }
-    true
+    &entry.as_ref().unwrap().1
+}
+
+pub(super) fn caption_height(width: u32) -> u32 {
+    if width < 240 {
+        0
+    } else {
+        (32. * (width as f32 / 510.)).round() as u32
+    }
+}
+
+impl OverlayCache {
+    pub fn header(
+        &mut self,
+        w: u32,
+        win: &crate::protocol::WindowInfo,
+        action: Option<&str>,
+    ) -> &[u8] {
+        let key = (
+            w,
+            win.id,
+            win.title.clone(),
+            win.app_id.clone(),
+            action.map(str::to_owned),
+        );
+        cached(&mut self.header, key, || {
+            recording_header(w as usize, win, action)
+        })
+    }
+
+    // Restore these bounds on the next frame. An action that cannot be
+    // drawn beside the cursor may still be shown in the live header.
+    pub fn draw_indicators<'a>(
+        &mut self,
+        frame: &mut OverlayTarget<'_>,
+        win: &crate::protocol::WindowInfo,
+        cursor: Option<super::AiCursorOverlay>,
+        anchor: Option<(f64, f64)>,
+        action: Option<(&'a str, f32)>,
+        covered: &mut Vec<Rect>,
+    ) -> Option<&'a str> {
+        let badge = action.zip(anchor).and_then(|((label, alpha), point)| {
+            self.annotate_action(frame, point, win, label, alpha)
+        });
+        covered.extend(badge);
+        covered.extend(self.annotate(win.id, frame, cursor));
+        action.filter(|_| badge.is_none()).map(|(label, _)| label)
+    }
+
+    fn annotate_action(
+        &mut self,
+        frame: &mut OverlayTarget<'_>,
+        anchor: (f64, f64),
+        win: &crate::protocol::WindowInfo,
+        label: &str,
+        alpha: f32,
+    ) -> Option<Rect> {
+        let font = ui_font()?;
+        let scale = frame.width as f32 / 510.;
+        let w = (120. * scale).round() as usize;
+        let h = (32. * scale).round() as usize;
+        if frame.width < 240 || h > frame.height as usize {
+            return None;
+        }
+        let key = (frame.width, win.id, label.to_owned());
+        let bar = cached(&mut self.action, key, || {
+            let mut bar = vec![0u8; w * h * 4];
+            let style = window_palette(win.id);
+            let action_x = w as f32 * 0.5;
+            for (i, pixel) in bar.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = ((i % w) as f32 + 0.5 - action_x) / scale;
+                let y = ((i / w) as f32 + 0.5 - h as f32 * 0.5) / scale;
+                pixel.copy_from_slice(&pill_pixel(x, y, scale, 52., Pill::Action, style));
+            }
+            draw_action(&mut bar, w, h, label, scale, action_x, font, style.accent);
+
+            bar
+        });
+        let x = ((anchor.0 - frame.origin_x) * frame.scale).round() as i32;
+        let y = ((anchor.1 - frame.origin_y) * frame.scale).round() as i32;
+        let (left, top) = badge_position(
+            (x, y),
+            (w as i32, h as i32),
+            (frame.width as i32, frame.height as i32),
+        );
+        for (i, pixel) in bar.as_chunks::<4>().0.iter().enumerate() {
+            let idx = ((top + i / w) * frame.width as usize + left + i % w) * 4;
+            blend_pixel(&mut frame.rgba[idx..idx + 4], pixel, alpha);
+        }
+        Some(Rect {
+            x: left as u32,
+            y: top as u32,
+            w: w as u32,
+            h: h as u32,
+        })
+    }
+
+    fn annotate(
+        &mut self,
+        id: u64,
+        frame: &mut OverlayTarget<'_>,
+        cursor: Option<super::AiCursorOverlay>,
+    ) -> Option<Rect> {
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        if let Some(c) = cursor.filter(|c| c.alpha > 0.02) {
+            let key = (id, c.active, c.clicking);
+            let pixels = cached(&mut self.cursor, key, || {
+                build_ai_cursor_rgba(id, c.active, c.clicking)
+            });
+            // Match the attached cursor's logical dimensions and hotspot at any output scale.
+            let offset = 10. * f64::from(c.size) / 36.;
+            let side = (f64::from(c.size) * frame.scale).round().clamp(1., 576.) as usize;
+            let x0 = ((c.x - frame.origin_x - offset) * frame.scale).round() as i64;
+            let y0 = ((c.y - frame.origin_y - offset) * frame.scale).round() as i64;
+            for i in 0..side * side {
+                let x = x0.saturating_add((i % side) as i64);
+                let y = y0.saturating_add((i / side) as i64);
+                let sample = |v: usize| (2 * v + 1) * 36 / side;
+                let src = (sample(i / side) * 72 + sample(i % side)) * 4;
+                let p = &pixels[src..src + 4];
+                if !(0..w as i64).contains(&x) || !(0..h as i64).contains(&y) {
+                    continue;
+                }
+                let idx = (y as usize * w + x as usize) * 4;
+                blend_pixel(&mut frame.rgba[idx..idx + 4], p, c.alpha);
+            }
+            let x = x0.clamp(0, w as i64);
+            let y = y0.clamp(0, h as i64);
+            let right = x0.saturating_add(side as i64).clamp(0, w as i64);
+            let bottom = y0.saturating_add(side as i64).clamp(0, h as i64);
+            if right > x && bottom > y {
+                return Some(Rect {
+                    x: x as u32,
+                    y: y as u32,
+                    w: (right - x) as u32,
+                    h: (bottom - y) as u32,
+                });
+            }
+        }
+        None
+    }
 }
 
 // Write this strip separately so the recording never obscures app controls.
-pub(crate) fn recording_header(
-    w: usize,
-    win: &crate::protocol::WindowInfo,
-    action: Option<&str>,
-) -> Vec<u8> {
+fn recording_header(w: usize, win: &crate::protocol::WindowInfo, action: Option<&str>) -> Vec<u8> {
     if w < 240 {
         return Vec::new();
     }
@@ -908,7 +988,7 @@ pub(crate) fn recording_header(
         return Vec::new();
     };
     let scale = w as f32 / 510.;
-    let h = (32. * scale).round() as usize;
+    let h = caption_height(w as u32) as usize;
     let mut bar = [0, 0, 0, 255].repeat(w * h);
     let name = if win.title.trim().is_empty() {
         &win.app_id
@@ -916,12 +996,9 @@ pub(crate) fn recording_header(
         &win.title
     };
     let mut caption = format!("#{}   ", win.id);
-    let mut width: f32 = caption
-        .chars()
-        .map(|c| font.metrics(c, 9.).advance_width)
-        .sum();
+    let mut width: f32 = caption.chars().map(|c| font.advance(c, 9.)).sum();
     for c in name.chars().take(100).filter(|c| !c.is_control()) {
-        width += font.metrics(c, 9.).advance_width;
+        width += font.advance(c, 9.);
         if width > 210. {
             caption.push('…');
             break;
@@ -929,16 +1006,11 @@ pub(crate) fn recording_header(
         caption.push(c);
     }
     // Reserve the right edge even when idle. Neither pill depends on the other's width.
-    let half = caption
-        .chars()
-        .map(|c| font.metrics(c, 9.).advance_width)
-        .sum::<f32>()
-        * 0.5
-        + 13.;
+    let half = caption.chars().map(|c| font.advance(c, 9.)).sum::<f32>() * 0.5 + 13.;
     let cx = w as f32 * 0.5;
     let style = window_palette(win.id);
     let action_x = cx + 193. * scale;
-    for (i, pixel) in bar.chunks_exact_mut(4).enumerate() {
+    for (i, pixel) in bar.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let x = (i % w) as f32 + 0.5;
         let py = ((i / w) as f32 + 0.5 - h as f32 * 0.5) / scale;
         let (origin, radius, kind) = if (x - cx).abs() <= (half + 8.) * scale {
@@ -948,14 +1020,7 @@ pub(crate) fn recording_header(
         } else {
             continue;
         };
-        let color = pill_pixel(
-            (x - origin) / scale,
-            py,
-            scale,
-            radius,
-            kind,
-            style,
-        );
+        let color = pill_pixel((x - origin) / scale, py, scale, radius, kind, style);
         pixel[..3].copy_from_slice(&color[..3]);
     }
     let light = (245., 248., 255., 1.);
@@ -973,30 +1038,4 @@ pub(crate) fn recording_header(
         draw_action(&mut bar, w, h, label, scale, action_x, font, style.accent);
     }
     bar
-}
-
-pub(crate) fn annotate(id: u64, frame: &mut super::RenderedCapture, cursor: Option<super::AiCursorOverlay>) {
-    let (w, h) = (frame.width as usize, frame.height as usize);
-    if let Some(c) = cursor {
-        let pixels = build_ai_cursor_rgba(id, c.active, c.clicking);
-        // Match the attached cursor's logical dimensions and hotspot at any output scale.
-        let side = (36.0 * frame.scale).round().clamp(1., 576.) as usize;
-        let x0 = ((c.x - frame.origin_x - 10.) * frame.scale).round() as i64;
-        let y0 = ((c.y - frame.origin_y - 10.) * frame.scale).round() as i64;
-        for i in 0..side * side {
-            let x = x0.saturating_add((i % side) as i64);
-            let y = y0.saturating_add((i / side) as i64);
-            let sample = |v: usize| (2 * v + 1) * 36 / side;
-            let src = (sample(i / side) * 72 + sample(i % side)) * 4;
-            let p = &pixels[src..src + 4];
-            if !(0..w as i64).contains(&x) || !(0..h as i64).contains(&y) {
-                continue;
-            }
-            let idx = (y as usize * w + x as usize) * 4;
-            let inv = 1. - c.alpha * p[3] as f32 / 255.;
-            for (dst, src) in frame.rgba[idx..idx + 4].iter_mut().zip(p) {
-                *dst = (*dst as f32 * inv + *src as f32 * c.alpha).round() as u8;
-            }
-        }
-    }
 }

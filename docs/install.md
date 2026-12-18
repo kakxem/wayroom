@@ -56,7 +56,7 @@ Desktop systems may already have these. On minimal systems install the libraries
 **Ubuntu 24.04 / Debian 13**
 
 ```sh
-sudo apt install libwayland-client0 libwayland-server0 libxkbcommon0 libgbm1 \
+sudo apt install libwayland-client0 libwayland-server0 libxkbcommon0 libgbm1 libpixman-1-0 \
   libegl1 libgles2 libegl-mesa0 libgl1-mesa-dri dbus-daemon at-spi2-core \
   fontconfig fonts-dejavu-core ca-certificates curl coreutils tar gzip
 ```
@@ -65,14 +65,14 @@ sudo apt install libwayland-client0 libwayland-server0 libxkbcommon0 libgbm1 \
 
 ```sh
 sudo dnf install libwayland-client libwayland-server libxkbcommon libglvnd-egl \
-  libglvnd-gles mesa-libgbm mesa-libEGL mesa-dri-drivers libdrm systemd-libs \
+  libglvnd-gles mesa-libgbm mesa-libEGL mesa-dri-drivers libdrm pixman systemd-libs \
   dbus-daemon at-spi2-core fontconfig dejavu-sans-fonts ca-certificates curl tar gzip
 ```
 
 **Arch Linux**
 
 ```sh
-sudo pacman -Syu --needed wayland libxkbcommon libglvnd mesa libdrm systemd-libs \
+sudo pacman -Syu --needed wayland libxkbcommon libglvnd mesa libdrm pixman systemd-libs \
   dbus at-spi2-core fontconfig ttf-dejavu ca-certificates curl tar gzip
 ```
 
@@ -96,13 +96,13 @@ Install current stable [Rust and Cargo](https://rustup.rs/), the [runtime packag
 ```sh
 # Ubuntu / Debian
 sudo apt install build-essential pkg-config git libwayland-dev libxkbcommon-dev \
-  libegl-dev libgles-dev libgbm-dev libdrm-dev libudev-dev
+  libegl-dev libgles-dev libgbm-dev libdrm-dev libudev-dev libpixman-1-dev
 ```
 
 ```sh
 # Fedora
 sudo dnf install gcc git pkgconf-pkg-config wayland-devel libxkbcommon-devel \
-  libglvnd-devel mesa-libgbm-devel libdrm-devel systemd-devel
+  libglvnd-devel mesa-libgbm-devel libdrm-devel systemd-devel pixman-devel
 ```
 
 ```sh

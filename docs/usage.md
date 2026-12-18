@@ -105,9 +105,21 @@ The window ID and title stay centered above the app. A small indicator follows t
 
 Hide individual overlays with `--no-cursor` (pointer and click effects), `--no-actions` (action icons and labels) or `--no-title` (window number and title). Combine them freely. For example, `wayroom record --no-actions --no-title -o demo.mp4` keeps only the pointer. The equivalent MCP start options are `"no_actions": true` and `"no_title": true`. Use `"no_cursor": true` to hide the pointer independently.
 
+When following focus, Wayroom briefly zooms and blends the two windows. Use `--no-transitions` or `"no_transitions": true` for direct cuts. This leaves cursor motion and labels alone. Fixed-window and clean recordings skip transitions.
+
+For short demos on CPU-constrained machines, try `wayroom record --deferred -o demo.mp4` or pass `"deferred": true` on MCP start. Wayroom saves changed application images and tracks the compositor’s input events. It draws the cursor, labels and transitions after you stop. The MP4 holds still images until the next visible change. Direct clicks can show an approach animation without sending extra pointer events to the app.
+
+Deferred mode uses a private temporary directory under `TMPDIR` (normally `/tmp`). Wayroom can scale large windows to fit the 1280×720 video before saving samples. It compresses the sampled pixels losslessly with LZ4. It saves only the changed strips for small updates and a complete image for larger changes or a window switch. During export it reconstructs the images in order, deletes each temporary file as it goes and streams the video to FFmpeg. Peak space can far exceed the MP4 size. If `/tmp` is on tmpfs, these files use memory. For longer sessions, point `TMPDIR` at a disk-backed directory before starting the CLI or MCP server, or record live.
+
+Wait for the process to finish or for the MCP stop response before opening the video. The default live mode is preferable when disk space is limited or the file must be available immediately. Use matching daemon and recorder versions. `--clean` skips deferred rendering.
+
 For app-only video, use `wayroom record --clean -o demo.mp4` or pass `"clean": true` to `wayroom_record` on start. This hides Wayroom’s caption, cursor and action indicators. App menus, dialogs and sensitive content remain visible.
 
-Recording uses FFmpeg (included in the Nix wrapper) and writes silent H.264 MP4 at 1280×720, 30 fps by default. Omit the ID to follow focus, or specify an ID to stay on one window. Start after opening a window. Use Ctrl+C to finalize. Auto probes VA-API, NVENC, Vulkan and then libx264. Use `--encoder cpu` to force software or `--device` for another VA-API render node. Recording frames use uncompressed PAM in a private runtime directory before encoding.
+Recording uses FFmpeg (included in the Nix wrapper) and writes silent 1280×720 MP4 files. The default sampling limit is 30 fps. Wayroom uses variable frame rate, so unchanged images stay on screen until the next update. Omit the ID to follow focus, or specify an ID to stay on one window. Start after opening a window. Use Ctrl+C to finalize. Live recording reuses one raw image file in a private runtime directory.
+
+For H.264, the default codec, `auto` tries VA-API, NVENC, Vulkan, V4L2 M2M and finally libx264. Each probe sends FFmpeg the same I420 Matroska stream format used for recording, with a gap between frames. Use `--encoder v4l2` to select V4L2 M2M directly. Use `--device` to select a different VA-API render node. Use `--codec av1` for AV1 on supported VA-API, NVENC or Vulkan devices. It fails if no compatible encoder is available.
+
+To encode H.264 in software (libx264, CRF 19), use `wayroom record --encoder cpu -o demo.mp4` or pass `{"action":"start","path":"/tmp/demo.mp4","encoder":"cpu"}` to `wayroom_record` over MCP. This setting only affects video encoding. Applications and the Wayroom compositor can still use the GPU for rendering.
 
 ## MCP sessions and recordings
 
@@ -120,7 +132,7 @@ Recording uses FFmpeg (included in the Nix wrapper) and writes silent H.264 MP4 
 | `select` | Switch to a running `name`. Omit it to restore the initial connection. Recheck IDs and capture coordinates. |
 | `stop` | Stop a named daemon and its apps. Stopping the selected session restores the initial connection. |
 
-`wayroom_record` operates on the selected session. One MCP connection can run one recording per session concurrently. Start with `{"action":"start","path":"/tmp/demo.mp4"}` after opening a window. Supply a new absolute path on the server. Optional arguments are `id`, `fps` (1–60), `duration` (1–86400 seconds), `encoder` (auto, vaapi, nvenc, vulkan or cpu) and `device` (VA-API render node). The response identifies the chosen encoder after the first frame is sent.
+`wayroom_record` operates on the selected session. One MCP connection can run one recording per session concurrently. Start with `{"action":"start","path":"/tmp/demo.mp4"}` after opening a window. Supply a new absolute path on the server. Optional arguments are `id`, `fps` (1–60), `duration` (1–86400 seconds), `codec` (h264 or av1), `encoder` (auto, vaapi, nvenc, vulkan, v4l2 or cpu) and `device` (VA-API render node). The response identifies the chosen encoder after the first frame is captured.
 
 Use `{"action":"status"}` to check state. Switching sessions leaves the recording running. Switch back on the same connection and send `{"action":"stop"}` before stopping that session. Wait for `finished` before reading the MP4. A normal stdio disconnect finalizes open recordings and leaves the applications running. Another connection cannot manage those recordings. Explicitly stop before disconnecting to catch encoder errors.
 
@@ -149,3 +161,37 @@ Use `wayroom_status`, `wayroom_spawn` and `wayroom_wait_window` to locate a targ
 ```
 
 MCP image coordinates use the last capture. CLI coordinates are logical. Use `wayroom_resize`, `wayroom_attach`, `wayroom_detach` and `wayroom_close` for window management. See the [skill](../skills/wayroom/SKILL.md) for shell examples.
+
+### Pointer paths and held inputs
+
+Use `move` to hover without clicking. A single move sends the destination immediately. To deliver intermediate positions to the app, set `steps` (1–60) and optionally `step_delay_ms` (1–50, default 12). Set a starting position first when the window has no pointer. Timing depends on system load. Use `drag` for a straight drag between two points.
+
+For a pause or a change of direction, send one batch to `wayroom_act` or pass its actions array to `wayroom act 1`. Here the left button stays down for a second between movements.
+
+```json
+{"id":1,"actions":[
+  {"action":"mouse_down","x":900,"y":500},
+  {"action":"move","x":700,"y":400,"steps":20},
+  {"action":"wait","ms":1000},
+  {"action":"move","x":300,"y":200,"steps":30},
+  {"action":"mouse_up"}
+]}
+```
+
+Mouse presses use the last pointer position if coordinates are omitted. Pair the same button on both actions (default left).
+
+For a shortcut, use `wayroom key 1 Ctrl+Shift+S` or `{"action":"key","key":"Ctrl+Shift+S"}` in an actions array. Modifier names are case-insensitive. Use Ctrl, Alt, Shift and Super (also called Logo). The separate `modifiers` object still works with a single key. Choose one syntax per action.
+
+Use `key_down` and `key_up` to hold a modifier across several steps.
+
+```json
+[{"action":"key_down","key":"Shift"},{"action":"key","key":"Right"},{"action":"key","key":"Right"},{"action":"key_up","key":"Shift"}]
+```
+
+Keep held inputs in one batch and one window. Wayroom releases remaining presses on completion, on error or when the window closes. A daemon watchdog clears abandoned presses after 60 seconds without input. Avoid overlapping agents in one session.
+
+### Reduced motion
+
+Use `wayroom session create quiet --reduce-motion` for a new session or `wayroom spawn --reduce-motion -- nautilus` for one launch. MCP accepts `"reduce_motion": true` or `false` on `wayroom_spawn`. You can also set `WAYROOM_REDUCE_MOTION=1` before starting a daemon or MCP server. Override it per launch with `spawn --env WAYROOM_REDUCE_MOTION=0`. Existing processes keep their settings. The default is off.
+
+This opt-in mode gives launched apps a temporary XDG configuration directory and a private GSettings keyfile. Normal app preferences and profiles stored there may be unavailable, and changes there are temporary. Apps in the same session share this directory unless launched with the ephemeral preset. An explicit `XDG_CONFIG_HOME` takes precedence. Compatible GTK apps can skip transitions. Wayroom still animates its pointer and click feedback. This is not a sandbox.

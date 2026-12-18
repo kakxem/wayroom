@@ -2,6 +2,8 @@
 
 Let an agent use Linux apps in the background while you keep your mouse and keyboard. Bring a window onto your Wayland desktop to watch or take over, then send it back without restarting the app.
 
+[Install](#install) · [Usage](docs/usage.md) · [Architecture](docs/architecture.md) · [MCP](docs/usage.md#connect-an-agent)
+
 - Run Wayland and X11 apps even on a headless server. Wayroom provides its own Wayland compositor.
 - Give concurrent agents separate sessions, each with its own pointer, keyboard and clipboard.
 - Control apps through the CLI or MCP using screenshots, clicks and accessible controls.
@@ -59,4 +61,4 @@ wayroom skill install
 
 Start a new agent session. The skill works with the CLI alone or with [MCP](docs/usage.md#connect-an-agent) for inline screenshots.
 
-[Update Wayroom](docs/install.md#updates) · [Manage the skill](docs/install.md#agent-skill) · [Usage](docs/usage.md) · [How it works](docs/architecture.md) · [Credits](docs/acknowledgments.md) · [MIT license](LICENSE)
+[Update Wayroom](docs/install.md#updates) · [Manage the skill](docs/install.md#agent-skill) · [Credits](docs/acknowledgments.md) · [MIT license](LICENSE)

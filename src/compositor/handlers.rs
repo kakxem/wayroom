@@ -327,6 +327,7 @@ impl XdgShellHandler for WayroomState {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let target = surface.wl_surface().clone();
         if let Some(pos) = self.windows.iter().position(|w| w.wl_surface() == &target) {
+            self.release_inputs(pos);
             let win = self.windows.remove(pos);
             if win.attached {
                 self.closed_attached_windows.push(win.id);
@@ -603,6 +604,9 @@ impl WayroomState {
             commit_seq: 0,
             render_cache: None,
             ai_cursor_from: None,
+            held: Default::default(),
+            cursor_entered: None,
+            cursor_exited: None,
             ai_cursor_pos: None,
             ai_cursor_moved_at: None,
             ai_cursor_last_active: None,

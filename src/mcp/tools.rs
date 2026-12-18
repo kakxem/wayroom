@@ -1,5 +1,27 @@
 use super::*;
 
+fn parse_key(key: &Value, explicit: Option<&Value>) -> Result<(u32, Modifiers)> {
+    let Some((prefix, base)) = key.as_str().and_then(|s| s.rsplit_once('+')) else {
+        let modifiers = explicit.cloned().map(serde_json::from_value).transpose()?.unwrap_or_default();
+        return Ok((resolve_keycode(key)?, modifiers));
+    };
+    if explicit.is_some() {
+        bail!("use either a shortcut string or the modifiers field");
+    }
+    let mut mods = Modifiers::default();
+    for part in prefix.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" => mods.ctrl = true,
+            "shift" => mods.shift = true,
+            "alt" => mods.alt = true,
+            "super" | "logo" => mods.logo = true,
+            _ => bail!("invalid shortcut modifier '{part}'"),
+        }
+    }
+    Ok((resolve_keycode(&json!(base))?, mods))
+}
+
+
 pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value) -> Result<Vec<Value>> {
     match name {
         "wayroom_session" => management::session(cache, &args),
@@ -20,12 +42,16 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                     .cloned()
                     .context("wayroom_spawn requires command: string[]")?,
             )?;
-            let env: HashMap<String, String> = args
+            let mut env: HashMap<String, String> = args
                 .get("env")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?
                 .unwrap_or_default();
+            if let Some(v) = args.get("reduce_motion") {
+                let on = v.as_bool().context("reduce_motion must be boolean")?;
+                env.insert("WAYROOM_REDUCE_MOTION".into(), u8::from(on).to_string());
+            }
             let width = opt_u32(&args, "width")?;
             let height = opt_u32(&args, "height")?;
             let isolate_dbus = args
@@ -153,11 +179,18 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                 .or_else(|| args.get("steps"))
                 .and_then(|v| v.as_array())
                 .context("missing required array argument: actions")?;
+            let mut gesture = gesture::Gesture::default();
+            let mut pointers = HashMap::new();
             let prev_commit_seqs: HashMap<u64, u64> = match send_ipc(&IpcRequest::Status) {
                 Ok(IpcData::Status(st)) => st
                     .windows
                     .into_iter()
-                    .map(|w| (w.id, w.commit_seq))
+                    .map(|w| {
+                        if !w.cursor_exiting {
+                            if let Some(p) = w.pointer { pointers.insert(w.id, p); }
+                        }
+                        (w.id, w.commit_seq)
+                    })
                     .collect(),
                 _ => HashMap::new(),
             };
@@ -186,6 +219,14 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                     .and_then(|v| v.as_u64())
                     .or(default_id)
                     .with_context(|| format!("actions[{idx}] ('{action}') missing window 'id'"))?;
+                if gesture.id != id {
+                    if let Some(point) = gesture.point { pointers.insert(gesture.id, point); }
+                }
+                gesture.target(id)?;
+                if gesture.point.is_none() { gesture.point = pointers.remove(&id); }
+                if gesture.button.is_some() && matches!(action, "click" | "drag" | "scroll") {
+                    bail!("release the mouse button first");
+                }
                 last_id = Some(id);
                 match action {
                     "wait_for" | "expect" => {
@@ -205,6 +246,7 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                             let [x,y,w,h]=e.rect;
                             (x as f64+w as f64/2.,y as f64+h as f64/2.)
                         }else{map_window_coords(cache, id, step)?};
+                        gesture.point = Some((lx,ly));
                         let button = parse_button(step)?;
                         let count = opt_u32(step, "count")?.unwrap_or(1);
                         ensure_window_focus_settled(cache, id, lx, ly)?;
@@ -218,18 +260,24 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                             },
                         })?;
                     }
-                    "move" => {
-                        let (lx, ly) = map_window_coords(cache, id, step)?;
-                        send_ipc(&IpcRequest::WindowInput {
-                            id,
-                            event: WindowInputEvent::PointerMotion { x: lx, y: ly },
-                        })?;
+                    "move" => gesture.motion(step, map_window_coords(cache,id,step)?)?,
+                    "mouse_down" | "mouse_up" => {
+                        let point = if step.get("x").is_some() || step.get("y").is_some() {
+                            Some(map_window_coords(cache, id, step)?)
+                        } else { None };
+                        gesture.mouse(parse_button(step)?, action == "mouse_down", point)?;
+                    }
+                    "key_down" | "key_up" => {
+                        let code = resolve_keycode(&step["key"])?;
+                        if code > 767 { bail!("invalid evdev keycode"); }
+                        gesture.key(code, action == "key_down")?;
                     }
                     "drag" => {
                         let (fx, fy) =
                             map_window_coords_xy(cache, id, step, "from_x", "from_y")?;
                         let (tx, ty) = map_window_coords_xy(cache, id, step, "to_x", "to_y")?;
                         let button = parse_button(step)?;
+                        gesture.point = Some((tx,ty));
                         let drag_steps = opt_u32(step, "steps")?.unwrap_or(12);
                         let step_delay_ms = step
                             .get("step_delay_ms")
@@ -251,6 +299,7 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                     }
                     "scroll" => {
                         let (lx, ly) = map_window_coords(cache, id, step)?;
+                        gesture.point = Some((lx,ly));
                         let dx = step.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
                         let dy = step.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
                         send_ipc(&IpcRequest::WindowInput {
@@ -262,19 +311,20 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                         let key_val = step
                             .get("key")
                             .with_context(|| format!("actions[{idx}] missing 'key'"))?;
-                        let keycode = resolve_keycode(key_val)?;
-                        let modifiers: Modifiers = step
-                            .get("modifiers")
-                            .cloned()
-                            .map(serde_json::from_value)
-                            .transpose()?
-                            .unwrap_or_default();
+                        let (keycode, modifiers) = parse_key(key_val, step.get("modifiers"))?;
+                        if keycode > 767 { bail!("invalid evdev keycode"); }
+                        if gesture.keys.contains(&keycode)
+                            || (!gesture.keys.is_empty() && modifiers != Modifiers::default())
+                        {
+                            bail!("key conflicts with held keys");
+                        }
                         send_ipc(&IpcRequest::WindowInput {
                             id,
                             event: WindowInputEvent::KeyCombo { keycode, modifiers },
                         })?;
                     }
                     "type" => {
+                        if !gesture.keys.is_empty() { bail!("release held keys before typing text"); }
                         let text = step
                             .get("text")
                             .and_then(|v| v.as_str())
@@ -292,6 +342,7 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                 executed += 1;
             }
 
+            gesture.release()?;
             let want_capture = args
                 .get("capture")
                 .and_then(|v| v.as_bool())
@@ -468,6 +519,7 @@ pub(super) fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "command": { "type": "array", "items": { "type": "string" } },
+                    "reduce_motion": {"type":"boolean","description":"Use a temporary GTK configuration with animations disabled."},
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "width": { "type": "integer", "minimum": 100 },
                     "height": { "type": "integer", "minimum": 100 },
@@ -506,7 +558,7 @@ pub(super) fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "wayroom_act",
-            "description": "Execute one or more actions (click, move, drag, scroll, key, type, wait) inside isolated compositor windows in a single call. Returns updated PNG capture + popup_count/popup_rects by default (set capture=false or capture_after_ms=0 to skip).",
+            "description": "Execute one or more actions (click, move, drag, scroll, key, type, wait, mouse_down/up, key_down/up. Pair presses in one call on one window. Unreleased inputs are released at batch end) inside isolated compositor windows in a single call. Returns updated PNG capture + popup_count/popup_rects by default (set capture=false or capture_after_ms=0 to skip).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -516,7 +568,7 @@ pub(super) fn mcp_tool_definitions() -> Value {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "action": { "type": "string", "enum": ["click", "move", "drag", "scroll", "key", "type", "wait","wait_for","expect"] },
+                                "action": { "type": "string", "enum": ["click", "move", "mouse_down", "mouse_up", "key_down", "key_up", "drag", "scroll", "key", "type", "wait","wait_for","expect"] },
                                 "id": { "type": "integer" },
                                 "x": { "type": "number" },
                                 "y": { "type": "number" },
@@ -532,11 +584,11 @@ pub(super) fn mcp_tool_definitions() -> Value {
                                 "to_y": { "type": "number" },
                                 "button": button_schema,
                                 "count": { "type": "integer", "default": 1 },
-                                "steps": { "type": "integer", "default": 12 },
+                                "steps": { "type": "integer", "minimum":1, "maximum":60, "description":"Real pointer steps from current position. Default 1 for move, 12 for drag." },
                                 "step_delay_ms": { "type": "integer", "default": 12 },
                                 "dx": { "type": "number" },
                                 "dy": { "type": "number" },
-                                "key": { "oneOf": [{ "type": "string" }, { "type": "integer" }] },
+                                "key": { "description": "For key, use Ctrl+Shift+S or a single key with modifiers. For key_down and key_up use one key only.", "oneOf": [{ "type": "string" }, { "type": "integer" }] },
                                 "modifiers": modifiers_schema,
                                 "text": { "type": "string" },
                                 "submit": { "type": "boolean" },
@@ -604,6 +656,17 @@ pub(super) fn mcp_tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_strings_match_explicit_modifiers() {
+        let shortcut = parse_key(&json!("Ctrl+Shift+S"), None).unwrap();
+        assert_eq!(shortcut, parse_key(&json!("s"), Some(&json!({"ctrl":true,"shift":true}))).unwrap());
+        assert_eq!(shortcut.0, 31);
+        assert!(parse_key(&json!("Super + E"), None).unwrap().1.logo);
+        assert!(parse_key(&json!("Ctrl+L"), Some(&json!({"alt":true}))).is_err());
+        assert!(parse_key(&json!("Unknown+L"), None).is_err());
+        assert!(parse_key(&json!("Ctrl+"), None).is_err());
+    }
 
     #[test]
     fn map_window_coords_applies_negative_csd_origin() {

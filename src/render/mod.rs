@@ -89,7 +89,7 @@ pub struct RenderedCapture {
     pub rgba: Vec<u8>,
 }
 
-fn find_render_node_paths() -> Vec<PathBuf> {
+pub(crate) fn find_render_node_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/dev/dri") {
         for entry in entries.flatten() {

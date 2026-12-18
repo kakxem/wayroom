@@ -160,20 +160,7 @@ impl Control {
                 json!([{"action":"type","text":text,"submit":submit}]),
                 None,
             ),
-            Key { id, key } => {
-                let mut parts = key.split('+').rev();
-                let k = parts.next().unwrap();
-                let mut mods = json!({});
-                for part in parts {
-                    let m = part.to_ascii_lowercase();
-                    match m.as_str() {
-                        "ctrl" | "alt" | "shift" | "logo" => mods[m] = json!(true),
-                        "super" => mods["logo"] = json!(true),
-                        _ => bail!("invalid modifier {part}"),
-                    }
-                }
-                (id, json!([{"action":"key","key":k,"modifiers":mods}]), None)
-            }
+            Key { id, key } => (id, json!([{"action":"key","key":key}]), None),
             Act {
                 id,
                 actions,

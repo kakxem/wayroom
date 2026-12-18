@@ -113,6 +113,9 @@ pub struct InnerWindow {
     pub commit_seq: u64,
     pub render_cache: Option<WindowRenderCache>,
     pub ai_cursor_from: Option<(f64, f64)>,
+    held: HeldInputs,
+    pub cursor_entered: Option<Instant>,
+    pub cursor_exited: Option<Instant>,
     pub ai_cursor_pos: Option<(f64, f64)>,
     pub ai_cursor_moved_at: Option<Instant>,
     pub ai_cursor_last_active: Option<Instant>,
@@ -121,9 +124,34 @@ pub struct InnerWindow {
     pub action_label: Option<(Instant, String)>,
 }
 
+#[derive(Default)]
+struct HeldInputs {
+    button: Option<crate::protocol::PointerButton>,
+    keys: Vec<u32>,
+    touched: Option<Instant>,
+}
+
+const HANDOFF: f64 = 0.20;
+const ENTRY: f64 = 0.25;
+
+pub(crate) fn glide_seconds(distance: f64) -> f64 {
+    (0.08 + distance * 0.00042).min(0.35)
+}
+
 impl InnerWindow {
     pub fn recent_action(&self) -> Option<&str> {
-        self.action_label.as_ref().filter(|(at, _)| at.elapsed().as_millis() < 950).map(|(_, label)| label.as_str())
+        if let Some(button) = self.held.button {
+            if self.action_label.as_ref().is_some_and(|(_, label)| label == "Drag") {
+                return Some("Drag");
+            }
+            return Some(match button {
+                crate::protocol::PointerButton::Left => "Left held",
+                crate::protocol::PointerButton::Right => "Right held",
+                crate::protocol::PointerButton::Middle => "Middle held",
+                _ => "Button held",
+            });
+        }
+        self.action_label.as_ref().filter(|(at, _)| Instant::now().checked_duration_since(*at).is_some_and(|age| age.as_millis() < 950)).map(|(_, label)| label.as_str())
     }
 
     pub fn ai_cursor_overlay(&self) -> Option<AiCursorOverlay> {
@@ -146,29 +174,43 @@ impl InnerWindow {
         let (x, y) = if let (Some((fx, fy)), Some(moved_at)) =
             (self.ai_cursor_from, self.ai_cursor_moved_at)
         {
-            const GLIDE_SECS: f64 = 0.12;
-            let raw_t = (moved_at.elapsed().as_secs_f64() / GLIDE_SECS).clamp(0.0, 1.0);
-            // Smooth cubic ease-out
-            let ease = 1.0 - (1.0 - raw_t).powi(3);
+            let duration = glide_seconds((tx - fx).hypot(ty - fy));
+            let raw_t = (moved_at.elapsed().as_secs_f64() / duration).clamp(0.0, 1.0);
+            let ease = raw_t * raw_t * (3. - 2. * raw_t);
             (fx + (tx - fx) * ease, fy + (ty - fy) * ease)
         } else {
             (tx, ty)
         };
+        let visibility = if let Some(at) = self.cursor_exited {
+            1. - at.elapsed().as_secs_f64() / HANDOFF
+        } else {
+            self.cursor_entered.map_or(1., |at| at.elapsed().as_secs_f64() / ENTRY)
+        }.clamp(0., 1.);
+        if visibility == 0. && self.cursor_exited.is_some() { return None; }
         let clicking = self
             .ai_cursor_last_click
-            .is_some_and(|t| t.elapsed().as_secs_f32() < 0.35);
+            .is_some_and(|t| Instant::now().checked_duration_since(t).is_some_and(|d| d.as_secs_f32() < 0.35));
         Some(AiCursorOverlay {
             x,
             y,
-            alpha,
+            alpha: if visibility == 0. { 0. } else { alpha },
             active,
             clicking,
         })
     }
 
-    pub fn ai_cursor_is_gliding(&self) -> bool {
-        self.ai_cursor_moved_at
-            .is_some_and(|t| t.elapsed().as_secs_f64() < 0.13)
+    pub fn cursor_arrival(&self) -> Instant {
+        let mut end = Instant::now();
+        if let Some(at) = self.cursor_entered {
+            end = end.max(at + std::time::Duration::from_secs_f64(ENTRY));
+        }
+        if let (Some((x, y)), Some((fx, fy)), Some(at)) =
+            (self.ai_cursor_pos, self.ai_cursor_from, self.ai_cursor_moved_at)
+        {
+            let duration = glide_seconds((x - fx).hypot(y - fy));
+            end = end.max(at + std::time::Duration::from_secs_f64(duration));
+        }
+        end
     }
 
     /// Returns `true` only while the AI cursor is actively gliding, clicking, or transitioning
@@ -178,7 +220,10 @@ impl InnerWindow {
         if self.ai_cursor_pos.is_none() {
             return false;
         }
-        self.ai_cursor_is_gliding()
+        if let Some(at) = self.cursor_exited {
+            return at.elapsed().as_secs_f64() < HANDOFF;
+        }
+        self.cursor_arrival() > Instant::now()
             || self
                 .ai_cursor_last_click
                 .is_some_and(|t| t.elapsed().as_secs_f32() < 0.38)
@@ -189,6 +234,13 @@ impl InnerWindow {
 
     pub fn wl_surface(&self) -> &WlSurface {
         &self.surface
+    }
+
+    pub fn action_alpha(&self) -> f32 {
+        if self.held.button.is_some() { return 1.; }
+        self.action_label.as_ref().map_or(0., |(at, _)| {
+            ((0.8 - at.elapsed().as_secs_f32()) / 0.18).clamp(0., 1.)
+        })
     }
 
     pub fn info(&self, focused: bool, dh: &DisplayHandle) -> WindowInfo {
@@ -246,6 +298,8 @@ impl InnerWindow {
         }));
         let popup_count = popups.len();
         WindowInfo {
+            pointer: self.ai_cursor_pos.filter(|_| self.cursor_exited.is_none()),
+            cursor_exiting: self.cursor_exited.is_some_and(|at| at.elapsed().as_secs_f64() < HANDOFF),
             overlay_active: self.ai_cursor_is_animating() || self.recent_action().is_some(),
             id: self.id,
             title,
@@ -1110,19 +1164,22 @@ impl WayroomState {
 
     fn record_ai_pointer(&mut self, id: u64, x: f64, y: f64, clicked: bool) {
         let now = Instant::now();
+        let fade = std::time::Duration::from_secs_f64(HANDOFF);
+        let mut enter_at = now;
         let mut cleared_attached = Vec::new();
         for other in &mut self.windows {
-            if other.id != id && other.ai_cursor_pos.is_some() {
-                other.ai_cursor_pos = None;
-                other.ai_cursor_from = None;
-                other.ai_cursor_moved_at = None;
-                other.ai_cursor_last_active = None;
-                other.ai_cursor_last_click = None;
-                other.ai_cursor_visible_last_tick = false;
+            if other.id != id && other.ai_cursor_pos.is_some() && other.cursor_exited.is_none() {
+                // Reverse an unfinished entrance from its current visibility.
+                let visible = other.cursor_entered.map_or(fade, |at| fade.mul_f64((now.saturating_duration_since(at).as_secs_f64()/ENTRY).min(1.)));
+                other.cursor_exited = Some(now - (fade - visible));
+                other.action_label = None;
                 other.dirty = true;
                 if other.attached {
                     cleared_attached.push(other.id);
                 }
+            }
+            if let Some(at) = other.cursor_exited.filter(|_| other.id != id) {
+                enter_at = enter_at.max(at + fade);
             }
         }
         for cid in cleared_attached {
@@ -1133,20 +1190,32 @@ impl WayroomState {
 
         let mut is_attached = false;
         if let Some(win) = self.find_window_mut(id) {
-            if let Some(cur) = win.ai_cursor_overlay() {
-                let dist = ((x - cur.x).powi(2) + (y - cur.y).powi(2)).sqrt();
-                if dist > 4.0 {
+            // Input is immediate. Only the presentation and click feedback glide.
+            if let Some(cur) = win.ai_cursor_overlay().filter(|_| win.cursor_exited.is_none()) {
+                if win.ai_cursor_pos != Some((x, y)) {
                     win.ai_cursor_from = Some((cur.x, cur.y));
                     win.ai_cursor_moved_at = Some(now);
+                    if let Some(click) = win.ai_cursor_last_click.take() {
+                        if win.action_label.as_ref().is_some_and(|(at, _)| *at == click) {
+                            win.action_label = None;
+                        }
+                    }
                 }
             } else {
+                win.cursor_entered = Some(enter_at);
+                win.cursor_exited = None;
                 win.ai_cursor_from = None;
                 win.ai_cursor_moved_at = None;
+                win.ai_cursor_last_click = None;
             }
             win.ai_cursor_pos = Some((x, y));
             win.ai_cursor_last_active = Some(now);
             if clicked {
-                win.ai_cursor_last_click = Some(now);
+                let arrival = win.cursor_arrival();
+                win.ai_cursor_last_click = Some(arrival);
+                if let Some((at, _)) = &mut win.action_label {
+                    *at = arrival;
+                }
             }
             win.ai_cursor_visible_last_tick = true;
             is_attached = win.attached;
@@ -1160,6 +1229,10 @@ impl WayroomState {
     // Refresh the label on each step so long drags outlast the normal fade.
     pub fn mark_drag_step(&mut self, id: u64) {
         if let Some(win) = self.find_window_mut(id) {
+            // The drag timer already interpolates each position.
+            win.ai_cursor_from = None;
+            win.ai_cursor_moved_at = None;
+            win.ai_cursor_last_click = None;
             match &mut win.action_label {
                 Some((at, label)) if label == "Drag" => *at = Instant::now(),
                 slot => *slot = Some((Instant::now(), "Drag".into())),
@@ -1167,9 +1240,58 @@ impl WayroomState {
         }
     }
 
+    // A killed CLI cannot run its batch cleanup. Release the seat even when
+    // the target has disappeared, without focusing a different window.
+    pub fn expire_inputs(&mut self) {
+        for i in 0..self.windows.len() {
+            if self.windows[i].held.touched.is_some_and(|at| at.elapsed().as_secs() >= 60) {
+                self.release_inputs(i);
+            }
+        }
+    }
+
+    fn release_inputs(&mut self, index: usize) {
+        let held = std::mem::take(&mut self.windows[index].held);
+        if let Some(button) = held.button {
+            let win = &mut self.windows[index];
+            win.action_label = None;
+            win.ai_cursor_last_click = None;
+            let pointer = self.seat.get_pointer().unwrap();
+            pointer.button(self, &ButtonEvent {
+                button: button.to_evdev_code(), state: ButtonState::Released,
+                serial: SERIAL_COUNTER.next_serial(), time: InputTime::now(),
+            });
+            pointer.frame(self);
+        }
+        for code in held.keys.into_iter().rev() {
+            self.seat.get_keyboard().unwrap().input(self, Keycode::new(code + 8),
+                BackendKeyState::Released, SERIAL_COUNTER.next_serial(), InputTime::now(),
+                |_, _, _| FilterResult::<()>::Forward);
+        }
+    }
+
     pub fn inject_window_input(&mut self, id: u64, event: WindowInputEvent) -> Result<()> {
         self.focus_window_on_seat(id)?;
-        if let Some(label) = crate::record::action_label(&event) {
+        let win = self.find_window_mut(id).unwrap();
+        if win.held.button.is_some() || !win.held.keys.is_empty() {
+            win.held.touched = Some(Instant::now());
+        }
+        let label = if let WindowInputEvent::KeyCombo { keycode, mut modifiers } = event {
+            for code in &win.held.keys {
+                match code {
+                    29 | 97 => modifiers.ctrl = true,
+                    42 | 54 => modifiers.shift = true,
+                    56 => modifiers.alt = true,
+                    125 | 126 => modifiers.logo = true,
+                    _ => {}
+                }
+            }
+            crate::record::action_label(&WindowInputEvent::KeyCombo { keycode, modifiers })
+        } else {
+            crate::record::action_label(&event)
+        };
+        let held = win.held.button.is_some();
+        if let Some(label) = label {
             let win = self.find_window_mut(id).unwrap();
             win.action_label = Some((Instant::now(), label));
         }
@@ -1177,8 +1299,15 @@ impl WayroomState {
         let pointer = self.seat.get_pointer().unwrap();
 
         match event {
-            WindowInputEvent::PointerMotion { x, y } => {
+            WindowInputEvent::PointerMotion { x, y } | WindowInputEvent::PointerStep { x, y } => {
                 self.record_ai_pointer(id, x, y, false);
+                let win = self.find_window_mut(id).unwrap();
+                if held {
+                    self.mark_drag_step(id);
+                } else if matches!(event, WindowInputEvent::PointerStep { .. }) {
+                    win.ai_cursor_from = None;
+                    win.ai_cursor_moved_at = None;
+                }
                 let (pt, under) = self.hit_test_window(id, x, y)?;
                 let serial = SERIAL_COUNTER.next_serial();
                 pointer.motion(
@@ -1198,7 +1327,7 @@ impl WayroomState {
                 button,
                 state,
             } => {
-                self.record_ai_pointer(id, x, y, matches!(state, KeyState::Pressed));
+                self.record_ai_pointer(id, x, y, false);
                 let (pt, under) = self.hit_test_window(id, x, y)?;
                 let serial1 = SERIAL_COUNTER.next_serial();
                 pointer.motion(
@@ -1212,6 +1341,13 @@ impl WayroomState {
                 );
                 pointer.frame(self);
 
+                let win = self.find_window_mut(id).unwrap();
+                win.held.button = matches!(state, KeyState::Pressed).then_some(button);
+                win.held.touched = Some(Instant::now());
+                win.ai_cursor_from = None;
+                win.ai_cursor_moved_at = None;
+                win.ai_cursor_last_click = win.held.button.map(|_| win.cursor_arrival());
+                win.action_label = None;
                 let serial2 = SERIAL_COUNTER.next_serial();
                 pointer.button(
                     self,
@@ -1334,6 +1470,13 @@ impl WayroomState {
                 pointer.frame(self);
             }
             WindowInputEvent::Key { keycode, state } => {
+                if keycode > 767 { bail!("invalid keycode"); }
+                let win = self.find_window_mut(id).unwrap();
+                win.held.touched = Some(Instant::now());
+                match state {
+                    KeyState::Pressed => win.held.keys.push(keycode),
+                    KeyState::Released => win.held.keys.retain(|k| *k != keycode),
+                }
                 let serial = SERIAL_COUNTER.next_serial();
                 let kbd = self.seat.get_keyboard().unwrap();
                 kbd.input(

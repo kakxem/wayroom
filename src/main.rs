@@ -27,8 +27,57 @@ use crate::protocol::{AttachCloseAction, IpcData, IpcRequest};
 struct Cli {
     #[arg(long, global=true)]
     session: Option<String>,
+    /// Request reduced GTK animations for new sessions or a specific launch.
+    #[arg(long, global=true)]
+    reduce_motion: bool,
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(clap::Args)]
+struct Launch {
+    /// Initial window width in logical pixels.
+    #[arg(long)]
+    width: Option<u32>,
+    /// Initial window height in logical pixels.
+    #[arg(long)]
+    height: Option<u32>,
+    /// Use the shared private Wayroom session bus (for GTK single-instance apps like Nautilus).
+    #[arg(long)]
+    isolate_dbus: bool,
+    /// Generic isolation preset (none, dbus, ephemeral).
+    #[arg(long, default_value = "dbus")]
+    preset: String,
+    /// Extra environment variables (KEY=VALUE).
+    #[arg(long = "env")]
+    envs: Vec<String>,
+    /// Command and arguments to execute.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
+impl Launch {
+    fn request(self, reduce_motion: bool) -> Result<IpcRequest> {
+        let mut env = parse_env_pairs(self.envs)?;
+        if reduce_motion {
+            env.insert("WAYROOM_REDUCE_MOTION".into(), "1".into());
+        }
+        Ok(IpcRequest::Spawn {
+            command: self.command,
+            env,
+            width: self.width,
+            height: self.height,
+            isolate_dbus: self.isolate_dbus,
+            preset: Some(self.preset),
+        })
+    }
+}
+
+fn spawn(request: IpcRequest) -> Result<protocol::SpawnResult> {
+    match mcp::send_ipc(&request)? {
+        IpcData::Spawn(result) => Ok(result),
+        _ => bail!("unexpected IPC response for Spawn"),
+    }
 }
 
 #[derive(Subcommand)]
@@ -44,52 +93,17 @@ enum Commands {
     /// Query current daemon status and managed windows.
     Status,
     /// Spawn a GUI command inside the isolated Wayland session.
-    Spawn {
-        /// Initial window width in logical pixels.
-        #[arg(long)]
-        width: Option<u32>,
-        /// Initial window height in logical pixels.
-        #[arg(long)]
-        height: Option<u32>,
-        /// Use the shared private Wayroom session bus (for GTK single-instance apps like Nautilus).
-        #[arg(long)]
-        isolate_dbus: bool,
-        /// Generic isolation preset (none, dbus, ephemeral).
-        #[arg(long, default_value = "dbus")]
-        preset: String,
-        /// Extra environment variables (KEY=VALUE).
-        #[arg(long = "env")]
-        envs: Vec<String>,
-        /// Command and arguments to execute.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
+    Spawn(Launch),
     /// Spawn a GUI command inside Wayroom and immediately attach it natively to your host desktop.
     Run {
-        /// Initial window width in logical pixels.
-        #[arg(long)]
-        width: Option<u32>,
-        /// Initial window height in logical pixels.
-        #[arg(long)]
-        height: Option<u32>,
-        /// Use the shared private Wayroom session bus.
-        #[arg(long)]
-        isolate_dbus: bool,
-        /// Generic isolation preset (none, dbus, ephemeral).
-        #[arg(long, default_value = "dbus")]
-        preset: String,
+        #[command(flatten)]
+        launch: Launch,
         /// Action when host window is closed via compositor close (detach or close).
         #[arg(long, default_value = "detach")]
         on_host_close: String,
         /// Timeout in ms to wait for the first window to map before attaching.
         #[arg(long, default_value_t = 8000)]
         timeout_ms: u64,
-        /// Extra environment variables (KEY=VALUE).
-        #[arg(long = "env")]
-        envs: Vec<String>,
-        /// Command and arguments to execute.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
     },
     /// Promote a Wayroom window onto the host Wayland desktop as a native window.
     Attach {
@@ -147,6 +161,9 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     if let Some(name) = cli.session { control::select(&name)?; }
+    if cli.reduce_motion && !matches!(cli.command, Commands::Spawn(_) | Commands::Run {..}) {
+        std::env::set_var("WAYROOM_REDUCE_MOTION","1");
+    }
     match cli.command {
         Commands::Skill(args) => args.run(),
         Commands::Control(cmd) => cmd.run(),
@@ -159,56 +176,19 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&status)?);
             Ok(())
         }
-        Commands::Spawn {
-            width,
-            height,
-            isolate_dbus,
-            preset,
-            envs,
-            command,
-        } => {
-            let env_map = parse_env_pairs(envs)?;
-            let IpcData::Spawn(res) = mcp::send_ipc(&IpcRequest::Spawn {
-                command,
-                env: env_map,
-                width,
-                height,
-                isolate_dbus,
-                preset: Some(preset),
-            })?
-            else {
-                bail!("unexpected IPC response for Spawn");
-            };
+        Commands::Spawn(launch) => {
+            let res = spawn(launch.request(cli.reduce_motion)?)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Commands::Run {
-            width,
-            height,
-            isolate_dbus,
-            preset,
-            on_host_close,
-            timeout_ms,
-            envs,
-            command,
-        } => {
-            let env_map = parse_env_pairs(envs)?;
+        Commands::Run { launch, on_host_close, timeout_ms } => {
             let action = parse_close_action(&on_host_close)?;
+            let request = launch.request(cli.reduce_motion)?;
             let prev_ids: Vec<u64> = match mcp::send_ipc(&IpcRequest::Status)? {
                 IpcData::Status(st) => st.windows.into_iter().map(|w| w.id).collect(),
                 _ => Vec::new(),
             };
-            let IpcData::Spawn(spawn) = mcp::send_ipc(&IpcRequest::Spawn {
-                command,
-                env: env_map,
-                width,
-                height,
-                isolate_dbus,
-                preset: Some(preset),
-            })?
-            else {
-                bail!("unexpected IPC response for Spawn");
-            };
+            let spawn = spawn(request)?;
 
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             let win_id = loop {
@@ -272,6 +252,23 @@ struct DoctorCheck {
     hint: Option<&'static str>,
 }
 
+impl DoctorCheck {
+    fn ok(name: &'static str, detail: String) -> Self {
+        Self { name, status: "ok", detail, hint: None }
+    }
+
+    fn warn(name: &'static str, detail: impl Into<String>, hint: &'static str) -> Self {
+        Self { name, status: "warn", detail: detail.into(), hint: Some(hint) }
+    }
+
+    fn binary(name: &'static str, bin: &str, hint: &'static str) -> Self {
+        match find_in_path(bin) {
+            Some(p) => Self::ok(name, p.display().to_string()),
+            None => Self::warn(name, if bin == "fc-match" { "fc-match not found in PATH" } else { "not found in PATH" }, hint),
+        }
+    }
+}
+
 fn find_in_path(bin: &str) -> Option<std::path::PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -284,195 +281,51 @@ fn find_in_path(bin: &str) -> Option<std::path::PathBuf> {
 }
 
 fn run_doctor(as_json: bool) -> Result<()> {
-    let mut checks: Vec<DoctorCheck> = Vec::new();
-
-    // 1. XDG_RUNTIME_DIR
-    let rdir = crate::protocol::runtime_dir();
-    if rdir.is_dir() {
-        checks.push(DoctorCheck {
-            name: "runtime_dir",
-            status: "ok",
-            detail: rdir.display().to_string(),
-            hint: None,
-        });
+    let rdir = protocol::runtime_dir();
+    let mut checks = vec![if rdir.is_dir() {
+        DoctorCheck::ok("runtime_dir", rdir.display().to_string())
     } else {
-        checks.push(DoctorCheck {
+        DoctorCheck {
             name: "runtime_dir",
             status: "fail",
             detail: format!("{} does not exist", rdir.display()),
             hint: Some("Ensure XDG_RUNTIME_DIR is set and writable."),
-        });
-    }
-
-    // 2. Host Wayland display (required for attach/detach; optional for pure headless)
-    match crate::protocol::discover_host_wayland_display() {
-        Some(disp) => checks.push(DoctorCheck {
-            name: "host_wayland",
-            status: "ok",
-            detail: format!("WAYLAND_DISPLAY={disp}"),
-            hint: None,
-        }),
-        None => checks.push(DoctorCheck {
-            name: "host_wayland",
-            status: "warn",
-            detail: "no Wayland display socket found".into(),
-            hint: Some("Headless mode works, but live attach/detach requires a Wayland session."),
-        }),
-    }
-
-    // 3. GPU DRM render node (/dev/dri/renderD*)
-    let mut render_nodes: Vec<std::path::PathBuf> = std::fs::read_dir("/dev/dri")
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("renderD"))
-        })
-        .collect();
-    render_nodes.sort();
-    if let Some(node) = render_nodes.first() {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(node)
-        {
-            Ok(_) => checks.push(DoctorCheck {
-                name: "gpu_render_node",
-                status: "ok",
-                detail: format!("{} (rw)", node.display()),
-                hint: None,
-            }),
-            Err(err) => checks.push(DoctorCheck {
-                name: "gpu_render_node",
-                status: "warn",
-                detail: format!("{} ({err})", node.display()),
-                hint: Some(
-                    "Add your user to the 'render' / 'video' group for GPU DMA-BUF acceleration.",
-                ),
-            }),
         }
-    } else {
-        checks.push(DoctorCheck {
-            name: "gpu_render_node",
-            status: "warn",
-            detail: "no /dev/dri/renderD* found".into(),
-            hint: Some("Will fall back to software wl_shm rendering."),
-        });
-    }
-
-    match find_in_path("Xwayland") {
-        Some(p) => checks.push(DoctorCheck {
-            name: "xwayland",
-            status: "ok",
-            detail: p.display().to_string(),
-            hint: None,
-        }),
-        None => checks.push(DoctorCheck {
-            name: "xwayland",
-            status: "warn",
-            detail: "not found in PATH".into(),
-            hint: Some("Install Xwayland for X11 apps."),
-        }),
-    }
-
-    for (name, binary) in [
-        ("dbus_daemon", "dbus-daemon"),
-        ("dbus_run_session", "dbus-run-session"),
+    }];
+    checks.push(match protocol::discover_host_wayland_display() {
+        Some(disp) => DoctorCheck::ok("host_wayland", format!("WAYLAND_DISPLAY={disp}")),
+        None => DoctorCheck::warn("host_wayland", "no Wayland display socket found",
+            "Headless mode works, but live attach/detach requires a Wayland session."),
+    });
+    checks.push(match render::find_render_node_paths().first() {
+        Some(node) => match std::fs::OpenOptions::new().read(true).write(true).open(node) {
+            Ok(_) => DoctorCheck::ok("gpu_render_node", format!("{} (rw)", node.display())),
+            Err(err) => DoctorCheck::warn("gpu_render_node", format!("{} ({err})", node.display()),
+                "Add your user to the 'render' / 'video' group for GPU DMA-BUF acceleration."),
+        },
+        None => DoctorCheck::warn("gpu_render_node", "no /dev/dri/renderD* found",
+            "Will fall back to software wl_shm rendering."),
+    });
+    let dbus = "Install dbus for preset='dbus'/'ephemeral' single-instance app isolation.";
+    for (name, binary, hint) in [
+        ("xwayland", "Xwayland", "Install Xwayland for X11 apps."),
+        ("dbus_daemon", "dbus-daemon", dbus),
+        ("dbus_run_session", "dbus-run-session", dbus),
     ] {
-        match find_in_path(binary) {
-            Some(p) => checks.push(DoctorCheck {
-                name,
-                status: "ok",
-                detail: p.display().to_string(),
-                hint: None,
-            }),
-            None => checks.push(DoctorCheck {
-                name,
-                status: "warn",
-                detail: "not found in PATH".into(),
-                hint: Some(
-                    "Install dbus for preset='dbus'/'ephemeral' single-instance app isolation.",
-                ),
-            }),
-        }
+        checks.push(DoctorCheck::binary(name, binary, hint));
     }
-
-    // 6. AT-SPI2 accessibility bus / registry (optional, for include_elements)
-    if let Ok(explicit) = std::env::var("AT_SPI_BUS_ADDRESS") {
-        if !explicit.is_empty() {
-            checks.push(DoctorCheck {
-                name: "at_spi2",
-                status: "ok",
-                detail: format!("inherited AT_SPI_BUS_ADDRESS={explicit}"),
-                hint: None,
-            });
-        } else if let Some(addr) = compositor::a11y::query_host_a11y_bus_address() {
-            checks.push(DoctorCheck {
-                name: "at_spi2",
-                status: "ok",
-                detail: format!("host org.a11y.Bus ({addr})"),
-                hint: None,
-            });
-        } else if let Some(p) = compositor::a11y::find_atspi_registryd() {
-            checks.push(DoctorCheck {
-                name: "at_spi2",
-                status: "ok",
-                detail: p.display().to_string(),
-                hint: None,
-            });
-        } else {
-            checks.push(DoctorCheck {
-                name: "at_spi2",
-                status: "warn",
-                detail: "host org.a11y.Bus unavailable and at-spi2-registryd not found".into(),
-                hint: Some("Install at-spi2-core to enable AT-SPI2 UI element trees (include_elements=true)."),
-            });
-        }
-    } else if let Some(addr) = compositor::a11y::query_host_a11y_bus_address() {
-        checks.push(DoctorCheck {
-            name: "at_spi2",
-            status: "ok",
-            detail: format!("host org.a11y.Bus ({addr})"),
-            hint: None,
-        });
-    } else if let Some(p) = compositor::a11y::find_atspi_registryd() {
-        checks.push(DoctorCheck {
-            name: "at_spi2",
-            status: "ok",
-            detail: p.display().to_string(),
-            hint: None,
-        });
-    } else {
-        checks.push(DoctorCheck {
-            name: "at_spi2",
-            status: "warn",
-            detail: "host org.a11y.Bus unavailable and at-spi2-registryd not found".into(),
-            hint: Some(
-                "Install at-spi2-core to enable AT-SPI2 UI element trees (include_elements=true).",
-            ),
-        });
-    }
-
-    // 7. fontconfig fc-match (optional, for smooth TrueType popover labels)
-    match find_in_path("fc-match") {
-        Some(p) => checks.push(DoctorCheck {
-            name: "fontconfig",
-            status: "ok",
-            detail: p.display().to_string(),
-            hint: None,
-        }),
-        None => checks.push(DoctorCheck {
-            name: "fontconfig",
-            status: "warn",
-            detail: "fc-match not found in PATH".into(),
-            hint: Some(
-                "Install fontconfig for smooth TrueType labels in the attached pill popover.",
-            ),
-        }),
-    }
+    let bus = std::env::var("AT_SPI_BUS_ADDRESS").ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("inherited AT_SPI_BUS_ADDRESS={s}"))
+        .or_else(|| compositor::a11y::query_host_a11y_bus_address().map(|s| format!("host org.a11y.Bus ({s})")))
+        .or_else(|| compositor::a11y::find_atspi_registryd().map(|p| p.display().to_string()));
+    checks.push(match bus {
+        Some(detail) => DoctorCheck::ok("at_spi2", detail),
+        None => DoctorCheck::warn("at_spi2", "host org.a11y.Bus unavailable and at-spi2-registryd not found",
+            "Install at-spi2-core to enable AT-SPI2 UI element trees (include_elements=true)."),
+    });
+    checks.push(DoctorCheck::binary("fontconfig", "fc-match",
+        "Install fontconfig for smooth TrueType labels in the attached pill popover."));
 
     checks.push(skill::doctor_check());
 

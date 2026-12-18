@@ -42,7 +42,9 @@ with tempfile.TemporaryDirectory() as tmp:
         run('wait-for', 1, '--text', 'proof.txt')
         files = run('observe', 1, '--text', 'proof.', '--role', 'cell')['elements']
         # Grid views can expose multiple accessible cells at the same click target.
-        assert files and all(f['name'] == 'proof.txt' and f['enabled'] for f in files), files
+        # Nautilus can append the file type to the accessible name.
+        names = ('proof.txt', 'proof.txt. File')
+        assert files and all(f['name'] in names and f['enabled'] for f in files), files
         assert len({tuple(f['rect']) for f in files}) == 1, files
         run('click', 1, '--ref', files[0]['ref'], '--button', 'right')
         run('act', 1, json.dumps([dict(action='wait_for', name='Copy', role='menu item')]))

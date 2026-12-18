@@ -66,9 +66,13 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
             }
             app.flush_side_effects();
 
+            // Concurrent IPC clients can request a short glide after a long one.
+            // Keep clicks in request order across the shared pointer seat.
+            let arrival = app.compositor.find_window(id).unwrap().cursor_arrival();
+            app.attached_click_deadline = arrival.max(app.attached_click_deadline + Duration::from_millis(1));
             let mut stream_opt = Some(stream);
             if let Err(err) = app.loop_handle.insert_source(
-                Timer::from_duration(Duration::from_millis(125)),
+                Timer::from_deadline(app.attached_click_deadline),
                 move |_, _, app: &mut AppData| {
                     let res = app.compositor.inject_window_input(
                         id,
@@ -162,7 +166,6 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
                         }
                         return TimeoutAction::Drop;
                     }
-                    app.compositor.mark_drag_step(id);
                     app.flush_side_effects();
                     if step >= total_steps {
                         let res = app.compositor.inject_window_input(
@@ -234,8 +237,8 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
                 let anchor = cursor.map(|c| (c.x, c.y)).or_else(|| {
                     overlays.no_title.then_some((frame.origin_x + frame.logical_width / 2., frame.origin_y))
                 });
-                if let (Some(c), Some(label), Some((at, _))) = (anchor, action, &win.action_label) {
-                    let alpha = ((0.8 - at.elapsed().as_secs_f32()) / 0.18).clamp(0., 1.);
+                if let (Some(c), Some(label)) = (anchor, action) {
+                    let alpha = win.action_alpha();
                     if crate::render::annotate_action(&mut frame, c, &info, label, alpha) {
                         action = None;
                     }
@@ -290,6 +293,9 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
             if command.is_empty() {
                 bail!("spawn command cannot be empty");
             }
+            let custom_config = env.contains_key("XDG_CONFIG_HOME");
+            let reduce = env.get("WAYROOM_REDUCE_MOTION").cloned()
+                .or_else(|| std::env::var("WAYROOM_REDUCE_MOTION").ok());
             let command = apply_spawn_preset(
                 command,
                 &mut env,
@@ -340,6 +346,23 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
                 cmd.env("DISPLAY", disp);
             }
 
+            // GTK reads the desktop preference via GSettings. Only write
+            // inside a fresh profile owned by Wayroom, never the user's config.
+            if reduce.as_deref() == Some("1") && !custom_config {
+                if separate {
+                    if let Some(dir) = env.get("XDG_CONFIG_HOME") {
+                        reduced_motion_config(Path::new(dir))?;
+                    }
+                } else {
+                    if app.motion_config.is_none() {
+                        let dir = tempfile::tempdir_in(cache_dir())?;
+                        reduced_motion_config(dir.path())?;
+                        app.motion_config = Some(dir);
+                    }
+                    cmd.env("XDG_CONFIG_HOME", app.motion_config.as_ref().unwrap().path());
+                }
+                cmd.env("GSETTINGS_BACKEND", "keyfile");
+            }
             for (k, v) in env {
                 cmd.env(k, v);
             }
@@ -512,6 +535,19 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
     }
 }
 
+fn reduced_motion_config(root: &Path) -> Result<()> {
+    for (file, settings) in [
+        ("glib-2.0/settings/keyfile", "[org/gnome/desktop/interface]\nenable-animations=false\n"),
+        ("gtk-4.0/settings.ini", "[Settings]\ngtk-enable-animations=false\n"),
+        ("gtk-3.0/settings.ini", "[Settings]\ngtk-enable-animations=false\n"),
+    ] {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, settings)?;
+    }
+    Ok(())
+}
+
 fn apply_spawn_preset(
     command: Vec<String>,
     env: &mut std::collections::HashMap<String, String>,
@@ -561,46 +597,19 @@ mod tests {
 
     #[test]
     fn generic_isolation_presets_have_no_app_hardcoding() {
-        let mut env = std::collections::HashMap::new();
-        let mut iso = false;
-        let cmd = apply_spawn_preset(vec!["any-app".into()], &mut env, &mut iso, Some("none"));
-        assert!(!iso);
-        assert!(env.is_empty());
-        assert_eq!(cmd, vec!["any-app"]);
-
-        let mut env_dbus = std::collections::HashMap::new();
-        let mut iso_dbus = false;
-        let cmd_dbus = apply_spawn_preset(
-            vec!["any-app".into()],
-            &mut env_dbus,
-            &mut iso_dbus,
-            Some("dbus"),
-        );
-        assert!(iso_dbus);
-        assert!(env_dbus.is_empty());
-        assert_eq!(cmd_dbus, vec!["any-app"]);
-
-        let mut env_eph = std::collections::HashMap::new();
-        let mut iso_eph = false;
-        let cmd_eph = apply_spawn_preset(
-            vec!["helium-browser".into()],
-            &mut env_eph,
-            &mut iso_eph,
-            Some("ephemeral"),
-        );
-        assert!(iso_eph);
-        assert_eq!(cmd_eph, vec!["helium-browser"]);
-        assert!(env_eph
-            .get("XDG_CONFIG_HOME")
-            .is_some_and(|v| v.contains("/wayroom-profile-")));
-        assert!(env_eph
-            .get("XDG_DATA_HOME")
-            .is_some_and(|v| v.contains("/wayroom-profile-")));
-        assert!(env_eph
-            .get("XDG_CACHE_HOME")
-            .is_some_and(|v| v.contains("/wayroom-profile-")));
-        assert!(env_eph
-            .get("XDG_STATE_HOME")
-            .is_some_and(|v| v.contains("/wayroom-profile-")));
+        for preset in ["none", "dbus", "ephemeral"] {
+            let mut env = std::collections::HashMap::new();
+            let mut isolated = false;
+            let cmd = apply_spawn_preset(vec!["any-app".into()], &mut env, &mut isolated, Some(preset));
+            assert_eq!(cmd, ["any-app"]);
+            assert_eq!(isolated, preset != "none");
+            if preset == "ephemeral" {
+                for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
+                    assert!(env[key].contains("/wayroom-profile-"));
+                }
+            } else {
+                assert!(env.is_empty());
+            }
+        }
     }
 }

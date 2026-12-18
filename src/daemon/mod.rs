@@ -46,6 +46,8 @@ pub struct AppData {
     pub spawned_pgids: Vec<u32>,
     pub ipc_socket_path: PathBuf,
     pub fast_tick_running: bool,
+    attached_click_deadline: std::time::Instant,
+    motion_config: Option<tempfile::TempDir>,
 }
 
 impl AppData {
@@ -415,6 +417,8 @@ pub fn run_daemon() -> Result<()> {
         spawned_pgids: Vec::new(),
         ipc_socket_path: ipc_socket_path.clone(),
         fast_tick_running: false,
+        attached_click_deadline: std::time::Instant::now(),
+        motion_config: None,
     };
 
     // Best-effort connect to the host Wayland display at startup so our virtual output
@@ -477,6 +481,7 @@ pub fn run_daemon() -> Result<()> {
             Timer::from_duration(Duration::from_secs(1)),
             |_, _, app: &mut AppData| {
                 app.reap_children();
+                app.compositor.expire_inputs();
                 app.compositor.reclaim_idle_xwayland();
                 app.compositor.reclaim_idle_gpu();
                 if let Some(host) = app.host.as_mut() {

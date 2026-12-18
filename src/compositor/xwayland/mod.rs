@@ -350,6 +350,7 @@ impl WayroomState {
         else {
             return;
         };
+        self.release_inputs(idx);
         let win = self.windows.remove(idx);
         if win.attached {
             self.closed_attached_windows.push(win.id);

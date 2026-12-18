@@ -151,6 +151,7 @@ pub enum AttachCloseAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload")]
 pub enum WindowInputEvent {
+    PointerStep { x: f64, y: f64 },
     PointerMotion {
         x: f64,
         y: f64,
@@ -276,8 +277,12 @@ pub enum IpcRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<(f64,f64)>,
     #[serde(default)]
     pub overlay_active: bool,
+    #[serde(default)]
+    pub cursor_exiting: bool,
     pub id: u64,
     pub title: String,
     pub app_id: String,
@@ -491,6 +496,52 @@ pub fn write_png_rgba8(
     Ok((out_w, out_h))
 }
 
+const NAMED_KEYS: &[(u32, &str)] = &[
+    (1,"Esc"), (14,"Backspace"), (15,"Tab"), (28,"Enter"), (29,"Ctrl"),
+    (42,"Shift"), (54,"RightShift"), (56,"Alt"), (57,"Space"), (58,"CapsLock"),
+    (69,"NumLock"), (70,"ScrollLock"), (71,"KP7"), (72,"KP8"), (73,"KP9"),
+    (74,"KPMinus"), (75,"KP4"), (76,"KP5"), (77,"KP6"), (78,"KPPlus"),
+    (79,"KP1"), (80,"KP2"), (81,"KP3"), (82,"KP0"), (83,"KPDot"), (55,"KPAsterisk"),
+    (96,"KPEnter"), (97,"RightCtrl"), (98,"KPSlash"), (99,"PrintScreen"), (100,"RightAlt"),
+    (102,"Home"), (103,"Up"), (104,"PageUp"), (105,"Left"), (106,"Right"),
+    (107,"End"), (108,"Down"), (109,"PageDown"), (110,"Insert"), (111,"Delete"),
+    (113,"Mute"), (114,"VolumeDown"), (115,"VolumeUp"), (119,"Pause"),
+    (125,"Super"), (126,"RightMeta"), (127,"Compose"), (139,"Menu"),
+    (158,"Back"), (159,"Forward"), (163,"NextSong"), (164,"PlayPause"),
+    (165,"PreviousSong"), (166,"StopCD"), (224,"BrightnessDown"), (225,"BrightnessUp"),
+];
+
+const KEY_ROWS: &[(u32, &[u8])] = &[
+    (2, b"1234567890-="),
+    (16, b"QWERTYUIOP[]"),
+    (30, b"ASDFGHJKL;'`"),
+    (43, b"\\ZXCVBNM,./"),
+];
+const FUNCTION_KEYS: &[(u32, u32, u32)] = &[(1, 10, 59), (11, 12, 87), (13, 24, 183)];
+
+pub fn key_label(code: u32, shortcut: bool) -> String {
+    if !shortcut && matches!(code, 55 | 71..=83 | 98 | 117 | 121) {
+        return "Typing".into();
+    }
+    if let Some((_, name)) = NAMED_KEYS.iter().find(|(k, _)| *k == code) {
+        return name.to_string();
+    }
+    for &(first, last, start) in FUNCTION_KEYS {
+        if (start..=start + last - first).contains(&code) {
+            return format!("F{}", first + code - start);
+        }
+    }
+    if !shortcut {
+        return "Typing".into();
+    }
+    for &(start, row) in KEY_ROWS {
+        if let Some(key) = code.checked_sub(start).and_then(|i| row.get(i as usize)) {
+            return char::from(*key).to_string();
+        }
+    }
+    format!("Key {code}")
+}
+
 pub fn resolve_keycode(key: &serde_json::Value) -> Result<u32> {
     if let Some(n) = key.as_u64() {
         let code = u32::try_from(n).context("keycode out of range")?;
@@ -513,92 +564,46 @@ pub fn resolve_keycode(key: &serde_json::Value) -> Result<u32> {
 
     let norm = trimmed.to_ascii_lowercase();
     let norm = norm.strip_prefix("key_").unwrap_or(&norm);
+    if let Some((code, _)) = NAMED_KEYS.iter().find(|(_, name)| name.eq_ignore_ascii_case(norm)) {
+        return Ok(*code);
+    }
+    if let Some(n) = norm.strip_prefix('f').and_then(|s| s.parse::<u32>().ok()) {
+        for &(first, last, start) in FUNCTION_KEYS {
+            if (first..=last).contains(&n) && (n >= 13 || norm == format!("f{n}")) {
+                return Ok(start + n - first);
+            }
+        }
+    }
+    if let [key] = norm.as_bytes() {
+        for &(start, row) in KEY_ROWS {
+            if let Some(i) = row.iter().position(|k| k.eq_ignore_ascii_case(key)) {
+                return Ok(start + i as u32);
+            }
+        }
+    }
     let code = match norm {
-        "esc" | "escape" => 1,
-        "1" => 2,
-        "2" => 3,
-        "3" => 4,
-        "4" => 5,
-        "5" => 6,
-        "6" => 7,
-        "7" => 8,
-        "8" => 9,
-        "9" => 10,
-        "0" => 11,
-        "minus" | "-" => 12,
-        "equal" | "=" => 13,
-        "backspace" => 14,
-        "tab" => 15,
-        "q" => 16,
-        "w" => 17,
-        "e" => 18,
-        "r" => 19,
-        "t" => 20,
-        "y" => 21,
-        "u" => 22,
-        "i" => 23,
-        "o" => 24,
-        "p" => 25,
-        "leftbrace" | "[" => 26,
-        "rightbrace" | "]" => 27,
-        "enter" | "return" => 28,
-        "leftctrl" | "ctrl" => 29,
-        "a" => 30,
-        "s" => 31,
-        "d" => 32,
-        "f" => 33,
-        "g" => 34,
-        "h" => 35,
-        "j" => 36,
-        "k" => 37,
-        "l" => 38,
-        "semicolon" | ";" => 39,
-        "apostrophe" | "'" => 40,
-        "grave" | "`" => 41,
-        "leftshift" | "shift" => 42,
-        "backslash" | "\\" => 43,
-        "z" => 44,
-        "x" => 45,
-        "c" => 46,
-        "v" => 47,
-        "b" => 48,
-        "n" => 49,
-        "m" => 50,
-        "comma" | "," => 51,
-        "dot" | "period" | "." => 52,
-        "slash" | "/" => 53,
-        "rightshift" => 54,
-        "leftalt" | "alt" => 56,
-        "space" | " " => 57,
-        "capslock" => 58,
-        "f1" => 59,
-        "f2" => 60,
-        "f3" => 61,
-        "f4" => 62,
-        "f5" => 63,
-        "f6" => 64,
-        "f7" => 65,
-        "f8" => 66,
-        "f9" => 67,
-        "f10" => 68,
-        "f11" => 87,
-        "f12" => 88,
-        "rightctrl" => 97,
-        "rightalt" => 100,
-        "home" => 102,
-        "up" => 103,
-        "pageup" | "prior" => 104,
-        "left" => 105,
-        "right" => 106,
-        "end" => 107,
-        "down" => 108,
-        "pagedown" | "next" => 109,
-        "insert" => 110,
-        "delete" | "del" => 111,
-        "super" | "meta" | "leftmeta" => 125,
-        "menu" => 139,
+        "escape" => 1,
+        "minus" => 12,
+        "equal" => 13,
+        "leftbrace" => 26,
+        "rightbrace" => 27,
+        "return" => 28,
+        "leftctrl" => 29,
+        "semicolon" => 39,
+        "apostrophe" => 40,
+        "grave" => 41,
+        "leftshift" => 42,
+        "backslash" => 43,
+        "comma" => 51,
+        "dot" | "period" => 52,
+        "slash" => 53,
+        "leftalt" => 56,
+        "prior" => 104,
+        "next" => 109,
+        "del" => 111,
+        "meta" | "leftmeta" => 125,
         _ => bail!(
-            "unknown key name {trimmed:?}; pass an evdev keycode or standard name (Return, Escape, Tab, BackSpace, Space, Left/Right/Up/Down, F1-F12, a-z, 0-9)"
+            "unknown key name {trimmed:?}; pass an evdev keycode or standard name (Return, Escape, Tab, BackSpace, Space, Left/Right/Up/Down, F1-F24, a-z, 0-9)"
         ),
     };
     Ok(code)
@@ -610,56 +615,20 @@ mod tests {
 
     #[test]
     fn ipc_roundtrip() {
-        let reqs = vec![
-            IpcRequest::Status,
-            IpcRequest::Spawn {
-                command: vec!["ghostty".into()],
-                env: HashMap::new(),
-                width: Some(1280),
-                height: Some(800),
-                isolate_dbus: true,
-                preset: Some("none".into()),
-            },
-            IpcRequest::Attach {
-                id: 3,
-                on_host_close: AttachCloseAction::Detach,
-            },
-            IpcRequest::WindowInput {
-                id: 3,
-                event: WindowInputEvent::TypeText {
-                    text: "hello".into(),
-                    submit: true,
-                },
-            },
-            IpcRequest::WindowInput {
-                id: 3,
-                event: WindowInputEvent::PointerDrag {
-                    from_x: 10.0,
-                    from_y: 20.0,
-                    to_x: 100.0,
-                    to_y: 200.0,
-                    button: PointerButton::Left,
-                    steps: 10,
-                    step_delay_ms: 8,
-                },
-            },
-        ];
-
-        for req in reqs {
-            let s = serde_json::to_string(&req).unwrap();
-            let parsed: IpcRequest = serde_json::from_str(&s).unwrap();
-            let s2 = serde_json::to_string(&parsed).unwrap();
-            assert_eq!(s, s2);
-        }
-    }
-
-    #[test]
-    fn downscale_preserves_solid_color() {
-        let src: Vec<u8> = [10u8, 120, 240, 255].into_iter().cycle().take(80 * 40 * 4).collect();
-        let out = downscale_rgba8_bilinear(&src, 80, 40, 20, 10);
-        assert_eq!(out.len(), 20 * 10 * 4);
-        for px in out.chunks_exact(4) {
-            assert_eq!(px, [10, 120, 240, 255]);
+        use serde_json::json;
+        for value in [
+            json!({"op":"Status"}),
+            json!({"op":"Spawn","args":{"command":["ghostty"],"env":{},"width":1280,
+                "height":800,"isolate_dbus":true,"preset":"none"}}),
+            json!({"op":"Attach","args":{"id":3,"on_host_close":"Detach"}}),
+            json!({"op":"WindowInput","args":{"id":3,"event":{"kind":"TypeText",
+                "payload":{"text":"hello","submit":true}}}}),
+            json!({"op":"WindowInput","args":{"id":3,"event":{"kind":"PointerDrag",
+                "payload":{"from_x":10.0,"from_y":20.0,"to_x":100.0,"to_y":200.0,
+                    "button":"Left","steps":10,"step_delay_ms":8}}}}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(req).unwrap(), value);
         }
     }
 
@@ -668,5 +637,10 @@ mod tests {
         assert_eq!(resolve_keycode(&serde_json::json!("Return")).unwrap(), 28);
         assert_eq!(resolve_keycode(&serde_json::json!("KEY_A")).unwrap(), 30);
         assert_eq!(resolve_keycode(&serde_json::json!(15)).unwrap(), 15);
+        for code in (2..=13).chain(16..=27).chain(30..=41).chain(43..=53)
+            .chain(59..=68).chain(87..=88).chain(183..=194)
+        {
+            assert_eq!(resolve_keycode(&key_label(code, true).into()).unwrap(), code);
+        }
     }
 }

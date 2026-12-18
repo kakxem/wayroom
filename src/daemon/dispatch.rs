@@ -219,45 +219,41 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
 
 fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
     match req {
-        IpcRequest::RecordFrame { id, path, overlays } => {
-            // Focus can change between the status request and the first surface commit.
+        IpcRequest::RecordSource { id, path, size } => {
             if app.compositor.find_window(id).is_none() {
                 return Ok(IpcData::FramePending);
             }
-            let Some(mut frame) = app.compositor.sample_window(id, crate::protocol::CaptureSize::Native)? else {
+            // Compress in the recorder, never on the compositor's input thread.
+            let Some(frame) = app.compositor.sample_window(id, size)? else {
                 return Ok(IpcData::FramePending);
             };
-            let header = if overlays.no_title && overlays.no_cursor && overlays.no_actions {
-                Vec::new()
+            app.source.write(id, path, frame)
+        }
+        IpcRequest::RecordPoll { after, live } => {
+            let state = &mut app.compositor;
+            let now = state.start_time.elapsed().as_micros() as u64;
+            let (inputs, overlays) = if live {
+                let overlays = state
+                    .windows
+                    .iter()
+                    .map(|w| crate::protocol::LiveOverlay {
+                        id: w.id,
+                        cursor: w.ai_cursor_overlay(),
+                        action: w
+                            .recent_action()
+                            .map(|label| (label.to_owned(), w.action_alpha())),
+                    })
+                    .collect();
+                (Vec::new(), overlays)
             } else {
-                let win = app.compositor.find_window(id).context("recording window closed")?;
-                let info = win.info(false, &app.compositor.display_handle);
-                let cursor = win.ai_cursor_overlay();
-                let action = if overlays.no_actions { None } else { win.recent_action() };
-                let anchor = cursor.map(|c| (c.x, c.y)).or_else(|| {
-                    overlays.no_title.then_some((frame.origin_x + frame.logical_width / 2., frame.origin_y))
-                });
-                let mut cache = crate::render::OverlayCache::default();
-                let mut target = crate::render::OverlayTarget {
-                    width: frame.width, height: frame.height, rgba: &mut frame.rgba,
-                    origin_x: frame.origin_x, origin_y: frame.origin_y, scale: frame.scale,
-                };
-                let action = cache.draw_indicators(
-                    &mut target, &info, cursor.filter(|_| !overlays.no_cursor),
-                    anchor, action.map(|label| (label, win.action_alpha())), &mut Vec::new(),
-                );
-                if overlays.no_title {
-                    Vec::new()
-                } else {
-                    cache.header(frame.width, &info, action).to_vec()
-                }
+                (state.recording.poll(after)?, Vec::new())
             };
-            let rows = header.len() / (frame.width as usize * 4);
-            let mut file = std::fs::File::create(path)?;
-            writeln!(file, "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR", frame.width, frame.height as usize + rows)?;
-            file.write_all(&header)?;
-            file.write_all(&frame.rgba)?;
-            Ok(IpcData::Handled)
+            Ok(IpcData::RecordPoll {
+                now,
+                windows: state.window_infos(),
+                inputs,
+                overlays,
+            })
         }
         IpcRequest::StopSession => {
             if std::env::var_os("WAYROOM_NAMED").is_none() {

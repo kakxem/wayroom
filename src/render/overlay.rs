@@ -839,11 +839,23 @@ fn cached<K: PartialEq>(entry: &mut Cached<K>, key: K, draw: impl FnOnce() -> Ve
     &entry.as_ref().unwrap().1
 }
 
+pub(crate) fn warmup_font() -> bool {
+    ui_font().is_some()
+}
+
 pub(super) fn caption_height(width: u32) -> u32 {
     if width < 240 {
         0
     } else {
         (32. * (width as f32 / 510.)).round() as u32
+    }
+}
+
+pub(crate) fn header_rows(width: u32) -> u32 {
+    if ui_font().is_some() {
+        caption_height(width)
+    } else {
+        0
     }
 }
 

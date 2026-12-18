@@ -244,7 +244,7 @@ impl InnerWindow {
         })
     }
 
-    pub fn info(&self, focused: bool, dh: &DisplayHandle) -> WindowInfo {
+    fn info(&self, focused: bool, dh: &DisplayHandle) -> WindowInfo {
         let (title, app_id, pid) = if let Some(x) = self.window.x11_surface() {
             (
                 x.title(),
@@ -321,6 +321,7 @@ pub struct WayroomState {
     pub display_handle: DisplayHandle,
     pub loop_handle: LoopHandle<'static, AppData>,
     pub start_time: Instant,
+    pub(crate) recording: crate::record::InputLog,
     pub socket_name: String,
     pub gpu: Option<GpuContext>,
     pub clients: Vec<std::sync::Weak<InnerClientData>>,
@@ -439,6 +440,7 @@ impl WayroomState {
             display_handle: dh,
             loop_handle,
             start_time,
+            recording: Default::default(),
             socket_name,
             gpu: None,
             clients: Vec::new(),
@@ -1230,6 +1232,12 @@ impl WayroomState {
             let win = &mut self.windows[index];
             win.action_label = None;
             win.ai_cursor_last_click = None;
+            if self.recording.active() {
+                self.recording.push(crate::protocol::RecordedInput {
+                    micros: self.start_time.elapsed().as_micros() as u64,
+                    id: win.id, point: None, glide: false, held: false, click: false, label: None,
+                });
+            }
             let pointer = self.seat.get_pointer().unwrap();
             pointer.button(self, &ButtonEvent {
                 button: button.to_evdev_code(), state: ButtonState::Released,
@@ -1265,6 +1273,22 @@ impl WayroomState {
             crate::record::action_label(&event)
         };
         let held = win.held.button.is_some();
+        let recording = self.recording.active().then(|| {
+            use WindowInputEvent::*;
+            let point = match &event {
+                PointerStep{x,y} | PointerMotion{x,y} | PointerButton{x,y,..}
+                | PointerClick{x,y,..} | PointerScroll{x,y,..} => Some((*x,*y)),
+                _ => None,
+            };
+            let pressed = matches!(event, PointerButton{state:KeyState::Pressed,..});
+            let down = pressed || (held && !matches!(event,PointerButton{state:KeyState::Released,..}));
+            crate::protocol::RecordedInput {
+                micros:self.start_time.elapsed().as_micros() as u64, id, point,
+                glide: !held && matches!(event,PointerMotion{..}),
+                held:down, click:pressed || matches!(event,PointerClick{..}),
+                label:if held && point.is_some() && down { Some("Drag".into()) } else { label.clone() },
+            }
+        });
         if let Some(label) = label {
             let win = self.find_window_mut(id).unwrap();
             win.action_label = Some((Instant::now(), label));
@@ -1476,6 +1500,9 @@ impl WayroomState {
             }
         }
 
+        if let Some(input) = recording {
+            self.recording.push(input);
+        }
         if let Some(win) = self.find_window_mut(id) {
             win.dirty = true;
             win.needs_frame_callback = true;

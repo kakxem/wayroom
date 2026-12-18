@@ -2,7 +2,7 @@ mod overlay;
 pub(crate) mod pixels;
 mod shm;
 
-pub(crate) use overlay::{OverlayCache, OverlayTarget};
+pub(crate) use overlay::{header_rows, warmup_font, OverlayCache, OverlayTarget};
 pub(crate) use shm::capture as capture_shm;
 
 pub use overlay::{attach_pill_logical_size, detach_start};

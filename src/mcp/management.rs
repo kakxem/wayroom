@@ -33,11 +33,14 @@ pub(super) fn record_schema() -> Value {
           "id":{"type":"integer","minimum":1},
           "no_cursor":{"type":"boolean","default":false,"description":"Hide the agent pointer and click effects."},
           "no_actions":{"type":"boolean","default":false,"description":"Hide action labels and icons."},
+          "deferred":{"type":"boolean","default":false,"description":"Render indicators and transitions after capture. Stop waits for export. Uses temporary disk space."},
+          "no_transitions":{"type":"boolean","default":false,"description":"Cut directly between focused windows."},
           "no_title":{"type":"boolean","default":false,"description":"Hide the window number and title."},
           "clean":{"type":"boolean","default":false,"description":"On start, omit the window label, agent cursor and action indicators."},
           "fps":{"type":"integer","minimum":1,"maximum":60,"default":30},
           "duration":{"type":"integer","minimum":1,"maximum":86400,"description":"Seconds, otherwise record until stopped"},
-          "encoder":{"type":"string","enum":["auto","vaapi","nvenc","vulkan","cpu"],"default":"auto"},
+          "codec":{"type":"string","enum":["h264","av1"],"default":"h264","description":"AV1 requires hardware support."},
+          "encoder":{"type":"string","enum":["auto","vaapi","nvenc","vulkan","v4l2","cpu"],"default":"auto"},
           "device":{"type":"string","description":"VA-API render node"}}}
     })
 }

@@ -86,6 +86,32 @@ pub(super) fn blit_image(
     Ok(())
 }
 
+// A centred floating-point transform preserves the original 4.5% zoom.
+// Pixels beyond the edges are transparent black.
+pub fn zoom(mut src: PixmapMut<'_>, mut dst: PixmapMut<'_>, zoom: f64) -> Result<()> {
+    let (w, h) = (src.width() as f64, src.height() as f64);
+    let (dw, dh) = (dst.width() as f64, dst.height() as f64);
+    let step = 1. / ((dw / w).min(dh / h) * zoom);
+    let mut src = image(&mut src)?;
+    let mut dst = image(&mut dst)?;
+    src.set_transform(Transform::new([
+        [step, 0., (w - dw * step) / 2.],
+        [0., step, (h - dh * step) / 2.],
+        [0., 0., 1.],
+    ]))?;
+    src.set_filter(Filter::Bilinear, &[])?;
+    dst.composite32(
+        Operation::Src,
+        &src,
+        None,
+        (0, 0),
+        (0, 0),
+        (0, 0),
+        (dw as i32, dh as i32),
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -48,6 +48,7 @@ pub struct AppData {
     pub fast_tick_running: bool,
     attached_click_deadline: std::time::Instant,
     motion_config: Option<tempfile::TempDir>,
+    source: crate::record::SourceCache,
 }
 
 impl AppData {
@@ -419,6 +420,7 @@ pub fn run_daemon() -> Result<()> {
         fast_tick_running: false,
         attached_click_deadline: std::time::Instant::now(),
         motion_config: None,
+        source: Default::default(),
     };
 
     // Best-effort connect to the host Wayland display at startup so our virtual output
@@ -489,6 +491,7 @@ pub fn run_daemon() -> Result<()> {
                 app.compositor.expire_inputs();
                 app.compositor.reclaim_idle_xwayland();
                 app.compositor.reclaim_idle_gpu();
+                app.source.expire();
                 if let Some(host) = app.host.as_mut() {
                     host.tick_attached_overlays();
                 }

@@ -231,11 +231,16 @@ pub enum CaptureSize {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", content = "args")]
 pub enum IpcRequest {
-    RecordFrame {
+    RecordSource {
         id: u64,
         path: String,
         #[serde(default)]
-        overlays: RecordingOverlays,
+        size: CaptureSize,
+    },
+    RecordPoll {
+        after: Option<u64>,
+        #[serde(default)]
+        live: bool,
     },
     StopSession,
     Status,
@@ -318,6 +323,24 @@ pub struct AiCursorOverlay {
     pub size: i32,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveOverlay {
+    pub id: u64,
+    pub cursor: Option<AiCursorOverlay>,
+    pub action: Option<(String, f32)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordedInput {
+    pub micros: u64,
+    pub id: u64,
+    pub point: Option<(f64, f64)>,
+    pub glide: bool,
+    pub held: bool,
+    pub click: bool,
+    pub label: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub wayland_display: String,
@@ -361,6 +384,18 @@ pub struct AccessibleElement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data")]
 pub enum IpcData {
+    RecordPoll {
+        now: u64,
+        windows: Vec<WindowInfo>,
+        inputs: Vec<RecordedInput>,
+        #[serde(default)]
+        overlays: Vec<LiveOverlay>,
+    },
+    RecordPixels {
+        capture: CaptureResult,
+        // Missing means a complete replacement. An empty list means no visible change.
+        changes: Option<Vec<crate::render::pixels::Rect>>,
+    },
     FramePending,
     Handled,
     Status(DaemonStatus),

@@ -8,14 +8,15 @@ description: Use Wayroom to control Linux GUI apps in the background via CLI or 
 - **Start with a screenshot** for an unfamiliar screen, a one-off click, a visual check, a canvas or an empty area. Reuse a current screenshot when available. Capture again after layout changes.
 - **Use a filtered observe** when you know the control's label, especially for repeated steps or controls that move. Click a reference only when exactly one enabled match fits the intended action.
 - **Switch to a fresh screenshot immediately** if a lookup fails, returns no unique match, or a reference is stale. Continue visually for that view. Check what changed before retrying a click, especially if it could submit, overwrite or delete something.
+- When a window is attached, the user can resize it or interact with it. After a pause, resize or user interaction, take a fresh screenshot or check the current accessibility information before reusing coordinates.
 - Respect the user's chosen method. If it fails and they disallow alternatives, report the failure.
 
 ## Choose an interface
 
 Follow the user's interface preference. Otherwise, choose based on the task.
 
-- Prefer MCP when available for interactive work with frequent screenshots. Inline images can save a separate file-reading step.
-- Prefer the CLI for repeatable automation, scripts and shell pipelines. Both interfaces manage sessions and record video.
+- Prefer MCP for interactive tasks where the next step depends on what you see, especially when windows are attached to the desktop. `wayroom_act` can batch actions and pauses and return a screenshot inline.
+- Prefer the CLI for known sequences you want to repeat, script or combine with shell tools. Both interfaces can record video.
 - If MCP is unavailable, use the standalone CLI without setting up a server.
 
 Either interface can use screenshots or observe controls. When switching, use the same session and confirm the window ID with `status` or `wayroom_status` before acting.
@@ -52,6 +53,12 @@ wayroom --session qa act 1 - --capture menu.png <<'JSON'
 JSON
 ```
 
+For shortcuts use one action, e.g. `{"action":"key","key":"Ctrl+Shift+S"}` or `wayroom key 1 Ctrl+Shift+S`. Omit `modifiers` when using a shortcut string.
+
+Use `move` without a click to hover. For real intermediate positions, move to the start, then move to the destination with `steps` (1–60) and `step_delay_ms` (1–50). For a held gesture, pair `mouse_down` and `mouse_up` around moves and waits. Supply x and y on press or use the last position. Pair `key_down` and `key_up` around other keys to hold a modifier. Keep all presses and releases in one batch on one window. They are released at batch end, including on errors.
+
+Use `spawn --reduce-motion` or `"reduce_motion":true` only when a temporary configuration is appropriate. GTK apps may skip animations and may not see their usual preferences.
+
 ## Manage MCP sessions
 
 Use `wayroom_session` with `{"action":"list"}` to check the selected session. `{"action":"create","name":"qa"}` starts or reuses a session and selects it. Choose a unique name for independent work. Switch with `{"action":"select","name":"qa"}` or omit name to return to the initial connection. Check `wayroom_status` again after switching. IDs can repeat across sessions.
@@ -77,13 +84,15 @@ wayroom --session qa click 1 --ref REF
 
 Use the app's language and replace REF with a fresh reference. Batch predictable steps with `act`. Use `{"action":"wait_for","popup_count":1}` for a popup or `{"action":"wait_for","name":"Save","enabled":true,"timeout_ms":3000}` for a known accessible control. Verify the actual outcome independently.
 
-With MCP, `wayroom_act` returns a screenshot by default. Use `coord_space: "image_px"` for its pixels. Set `capture: false` for known steps that need no image. Use the same filters with `wayroom_observe`.
+With MCP, `wayroom_act` returns a screenshot by default. Coordinates default to `image_px` from the latest capture of that window. When reusing logical coordinates from the CLI, set `"coord_space":"logical"` on each coordinate-based action. Set `capture: false` for known steps that need no image. Use the same filters with `wayroom_observe`.
 
 ## Record and finish
 
 Start after a window opens. Omit the window ID to follow focus.
 
-Keep the default overlays for demonstrations. For app-only video use `record --clean` or pass `"clean":true` on MCP start. App content remains visible.
+Leave H.264 and automatic encoder selection enabled unless the user asks for a specific format. AV1 requires hardware support (`--codec av1` or `"codec":"av1"`).
+
+For short demos where interactive CPU use matters, use `--deferred` or `"deferred":true`. This needs extra temporary disk space. Wait for export to finish after stopping. Keep the default overlays for demonstrations. For direct window cuts use `--no-transitions` or `"no_transitions":true` on MCP recording start. For app-only video use `record --clean` or pass `"clean":true` on MCP start. App content remains visible.
 To hide selected overlays, combine `--no-cursor`, `--no-actions` and `--no-title` on the CLI or set the corresponding MCP booleans `no_cursor`, `no_actions` and `no_title` to true.
 
 - MCP: call `wayroom_record` with `{"action":"start","path":"/tmp/qa.mp4","fps":30}` using a fresh absolute path. Wait for success before interacting. Optionally add `id`, `duration` in seconds or `encoder`. A recording stays in its original session.

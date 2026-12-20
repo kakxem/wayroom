@@ -19,7 +19,7 @@ flowchart TD
 
 ## From a command to a click
 
-1. **Choose a session.** The CLI and MCP server send requests to the daemon over a local Unix socket. A named session has its own daemon, display, input devices and clipboard. Two agents using the same session share those resources, including focus and window IDs.
+1. **Choose a session.** The CLI and MCP server send requests to the daemon over a local Unix socket. A named session has its own daemon, display, input devices and clipboard. Clients in one session share window IDs. The CLI defaults to seat 0 and each MCP connection can reserve its own seat. [Additional seats](multiseat.md) provide independent pointers and keyboard focus when applications support them.
 2. **Launch an app.** The daemon points the new process at its Wayland socket. X11 clients connect through XWayland, which starts on demand. Apps in a session share a private D-Bus session by default.
 3. **Find a target.** A capture renders a window and its menus into an image. Observe queries the app’s AT-SPI2 accessibility tree over D-Bus. It can find a control by name or wait for text without analyzing pixels. If a custom widget exposes no useful information, the agent can still use the image.
 4. **Send input.** For a right-click, Wayroom locates the surface under the requested window coordinates and delivers pointer events through its virtual seat. Nautilus opens its own menu. The agent can capture the result and click Copy, then paste into another window in the same session.
@@ -82,7 +82,9 @@ flowchart TD
 
 **When does Wayroom need new pixels?** The recorder checks window state before requesting an image. If only the agent’s cursor moves over a static window, the recorder can reuse the app image and redraw the old and new cursor positions. When the app updates the window or a popup moves, the recorder requests fresh pixels. Large windows can be scaled to fit the video canvas before transfer, leaving room for the caption.
 
-**How much data crosses the process boundary?** An app may report that its entire window changed when only a button lit up. The daemon compares strips of pixels against its cached image and updates the changed regions in a private file. The recorder gets their coordinates over the session socket. A window or geometry change, or a missing cache entry, triggers a full refresh. The cache holds up to eight sources within a shared 32 MiB budget and expires entries after two seconds of inactivity.
+**How much data crosses the process boundary?** An app may report that its entire window changed when only a button lit up. The daemon compares strips of pixels against its cached image and updates the changed regions in a private file. The recorder gets their coordinates over the session socket. A window or geometry change, or a missing cache entry, triggers a full refresh. The cache holds up to 32 sources within a shared 32 MiB budget and expires entries after two seconds of inactivity.
+
+**How does a grid update?** The recorder requests changed windows in batches of up to four. Each cached window keeps its own private file across batches and layout changes. The recorder removes that file when the window leaves the grid or its image exceeds its share of the budget. The recorder keeps a clean background and up to 32 MiB of source images per grid. It restores the old pointer and label regions before drawing new ones. Layout transitions repaint the background. Once the scene settles, unchanged samples skip composition, conversion and encoding. The same worker that handles single-window video converts and sends one frame while the recorder samples the next.
 
 **How does a still image keep its duration?** The recorder draws the cursor, action labels and transitions, then converts the result to I420 (planar YUV 4:2:0). FFmpeg receives these frames with timestamps through a Matroska pipe. The timestamps let a frame stay visible until the next change. A final timestamp preserves the last pause when recording stops.
 
@@ -91,7 +93,7 @@ flowchart TD
 | | Live (default) | Deferred |
 | --- | --- | --- |
 | During capture | Draw overlays and encode as changes arrive | Save compressed image changes and track input events |
-| Temporary space | Reuse a single source image file | Accumulate changes until export |
+| Temporary space | One file per cached source plus the current batch | Accumulate changes until export |
 | On stop | Finish pending frames and finalize the MP4 | Replay the session and encode the MP4 |
 | Best suited to | Long recordings or limited temporary space | Short demos where encoding competes with the app for CPU time |
 
@@ -99,7 +101,9 @@ Deferred recording stores small changes as strips. For a full image, it stores t
 
 ### What uses the GPU?
 
-Three stages make independent choices. The **app** renders its own content. The **compositor** selects a capture path based on the surfaces it receives. GLES can run on a GPU or a software driver such as Mesa’s llvmpipe. The **encoder** turns video frames into compressed video through FFmpeg.
+Rendering, capture and encoding make independent choices. The **app** renders its own content. The **compositor** selects a capture path based on the surfaces it receives. GLES can run on a GPU or a software driver such as Mesa’s llvmpipe. The **encoder** turns video frames into compressed video through FFmpeg.
+
+Between capture and encoding, the recorder uses the CPU for overlays, scaling and conversion to I420. Grid mode also arranges the tiles on the CPU and caches unchanged cells. A hardware encoder accelerates compression. Its presence does not imply GPU composition or zero-copy capture. Check the CLI message `Recording with …` or the MCP start response for the selected encoder. The session's `gpu_backend` describes the compositor.
 
 For example, `--encoder cpu` (MCP `"encoder": "cpu"`) selects software H.264 encoding. Chromium can still render on the GPU, and Wayroom can still use GLES to capture its window. Conversely, a window captured entirely through SHM can use a hardware video encoder.
 

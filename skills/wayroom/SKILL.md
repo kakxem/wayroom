@@ -8,6 +8,8 @@ description: Use Wayroom to control Linux GUI apps in the background via CLI or 
 - **Start with a screenshot** for an unfamiliar screen, a one-off click, a visual check, a canvas or an empty area. Reuse a current screenshot when available. Capture again after layout changes.
 - **Use a filtered observe** when you know the control's label, especially for repeated steps or controls that move. Click a reference only when exactly one enabled match fits the intended action.
 - **Switch to a fresh screenshot immediately** if a lookup fails, returns no unique match, or a reference is stale. Continue visually for that view. Check what changed before retrying a click, especially if it could submit, overwrite or delete something.
+- Before showing or recording a cursor, give your own seat a short, recognizable name, even when working alone. Keep any name the user chose. Otherwise use your agent name or a task label such as `Budget` or `Files`. Avoid personal or client details. Use `wayroom_seat` with `{"action":"acquire","name":"Budget"}` for your current MCP seat, or `wayroom --session NAME seat name ID Budget` for the CLI seat you control. Keep the name stable across windows.
+- For a user handoff, call `wayroom_wait_for_detach` with the attached window ID. It returns immediately if already detached. On timeout (default 60 s), check status before continuing. Never force a detach to end the wait. Capture again after handoff.
 - When a window is attached, the user can resize it or interact with it. After a pause, resize or user interaction, take a fresh screenshot or check the current accessibility information before reusing coordinates.
 - Respect the user's chosen method. If it fails and they disallow alternatives, report the failure.
 
@@ -27,10 +29,13 @@ Run `wayroom --session NAME COMMAND`. The table shows the command after the sess
 
 | CLI | MCP |
 | --- | --- |
+| `seat list`, `seat create`, `seat name ID NAME`, `seat remove ID` | `wayroom_seat` with list, acquire, create, name or release |
 | `status` | `wayroom_status` |
 | `spawn -- PROGRAM ARGS...` | `wayroom_spawn` with a command array |
+| `wait --detached ID` | `wayroom_wait_for_detach` |
 | `wait --app-id APP` or `wait --title TITLE` | `wayroom_wait_window` |
-| `capture ID -o FILE.png` | `wayroom_capture` |
+| `capture ID -o FILE.png` | `wayroom_capture` with `id` |
+| `record --windows 1,2 -o FILE.png` | `wayroom_capture` with `{"windows":"1,2"}` |
 | `observe ID [--name NAME] [--text TEXT] [--role ROLE] [--enabled true]` | `wayroom_observe` |
 | `click ID X Y [--button right]` or `click ID --ref REF` | `wayroom_act` with a click action |
 | `key ID KEY` or `type ID TEXT [--submit]` | `wayroom_act` with key or type |
@@ -63,9 +68,17 @@ Use `spawn --reduce-motion` or `"reduce_motion":true` only when a temporary conf
 
 Use `wayroom_session` with `{"action":"list"}` to check the selected session. `{"action":"create","name":"qa"}` starts or reuses a session and selects it. Choose a unique name for independent work. Switch with `{"action":"select","name":"qa"}` or omit name to return to the initial connection. Check `wayroom_status` again after switching. IDs can repeat across sessions.
 
+## Coordinate agents in one session
+
+- Select the same named session for cooperating agents. Use separate stdio connections for parallel work. Each unpinned MCP connection automatically gets a seat on its first spawn or input. Acquire and name your seat before opening apps so clients can see it at startup. Check `{"action":"list"}` if unsure.
+- When agents share one MCP connection, reserve additional seats with `{"action":"create","name":"Notes"}`. Pass the returned number as the top-level `seat` on each `wayroom_act` batch for that agent. Calls on one connection are sequential. CLI input uses `--seat N` and defaults to seat 0.
+- Prefer one window per agent. A shared-window warning allows input through. Coordinate typing, dialogs and saves. Check the actual result even when a cursor moved. Some apps, including Chromium, may accept only the first seat. Use separate sessions and profiles if needed.
+- Release only your own leases with `wayroom_seat` and `{"action":"release","id":1}` using the actual ID. Session changes and disconnects release all leases on that connection. Explicitly pinned seats remain manual. Never stop a session that other agents are using.
+- For a live grid use `wayroom_record` with `{"action":"start","windows":"active","adaptive":true,"path":"/tmp/team.mp4"}` and a fresh path. Use `"all"` or `"1,2"` for a fixed selection. `cursor` filters pointers only. Check every visible window before sharing. Grid recording cannot use deferred mode.
+
 ## Run a task
 
-Use a distinct session per task and check window IDs. Keep windows detached unless the user wants to watch. Sessions share user files. Use temporary profiles for single-instance apps.
+Use a distinct session per independent project and check window IDs. Keep windows detached unless the user wants to watch. Sessions share user files. Use temporary profiles for single-instance apps.
 
 ```bash
 wayroom --session qa spawn -- nautilus --new-window
@@ -88,14 +101,18 @@ With MCP, `wayroom_act` returns a screenshot by default. Coordinates default to 
 
 ## Record and finish
 
-Start after a window opens. Omit the window ID to follow focus.
+By default, record one window at a time following focus. Open a window first. Specify an ID to stay on that window. Use `windows` for a grid, including `"all"` or `"active"` to start before any windows open. These modes show black while the selection is empty.
+
+For an app PNG use `wayroom_capture` with `id` or `wayroom capture ID -o app.png`. For an overview use `wayroom_capture` with `{"windows":"all","adaptive":true}` or `wayroom record --windows 1,2 -o grid.png`. Use `"windows":"1"` for one window with seat labels. Pick either `id` with optional `max_dim` or `windows` with grid options. Omit the grid path or supply a fresh path. A grid leaves individual coordinate mappings unchanged. Capture the target by `id` before using `image_px` to act on it.
+
+Recording targets 60 fps on every device. Omit `fps` to use the default. Set it explicitly for a requested frame rate or a lower recording load. Check the encoder reported at startup. Hardware encoding still uses CPU for grid composition.
 
 Leave H.264 and automatic encoder selection enabled unless the user asks for a specific format. AV1 requires hardware support (`--codec av1` or `"codec":"av1"`).
 
-For short demos where interactive CPU use matters, use `--deferred` or `"deferred":true`. This needs extra temporary disk space. Wait for export to finish after stopping. Keep the default overlays for demonstrations. For direct window cuts use `--no-transitions` or `"no_transitions":true` on MCP recording start. For app-only video use `record --clean` or pass `"clean":true` on MCP start. App content remains visible.
+For short single-window demos where interactive CPU use matters, use `--deferred` or `"deferred":true`. This needs extra temporary disk space. Wait for export to finish after stopping. Keep the default overlays for demonstrations. For direct window cuts use `--no-transitions` or `"no_transitions":true` on MCP recording start. For app-only video use `record --clean` or pass `"clean":true` on MCP start. App content remains visible.
 To hide selected overlays, combine `--no-cursor`, `--no-actions` and `--no-title` on the CLI or set the corresponding MCP booleans `no_cursor`, `no_actions` and `no_title` to true.
 
-- MCP: call `wayroom_record` with `{"action":"start","path":"/tmp/qa.mp4","fps":30}` using a fresh absolute path. Wait for success before interacting. Optionally add `id`, `duration` in seconds or `encoder`. A recording stays in its original session.
+- MCP: call `wayroom_record` with `{"action":"start","path":"/tmp/qa.mp4"}` using a fresh absolute path. Wait for success before interacting. Optionally add `id`, `duration` in seconds or `encoder`. A recording stays in its original session.
 - In the same connection and session, use `{"action":"status"}` to check progress and `{"action":"stop"}` to finalize. Verify the file before sharing. Only then use `wayroom_session` with `{"action":"stop","name":"qa"}` for a disposable session you own.
 - CLI: wait for encoder readiness on stderr before acting.
 

@@ -1,25 +1,29 @@
 # <img src="assets/wayroom.svg" width="48" alt=""> Wayroom
 
-Let an agent use Linux apps in the background while you keep your mouse and keyboard. Bring a window onto your Wayland desktop to watch or take over, then send it back without restarting the app.
+Let agents use Linux apps in the background while you keep your mouse and keyboard. Bring a window onto your Wayland desktop to watch or take over, then send it back without restarting the app.
 
 [Install](#install) · [Usage](docs/usage.md) · [Architecture](docs/architecture.md) · [MCP](docs/usage.md#connect-an-agent)
 
 - Run Wayland and X11 apps even on a headless server. Wayroom provides its own Wayland compositor.
-- Give concurrent agents separate sessions, each with its own pointer, keyboard and clipboard.
+- Give each agent [its own pointer and keyboard](docs/multiseat.md) in one session.
 - Control apps through the CLI or MCP using screenshots, clicks and accessible controls.
-- Record tasks as MP4 videos showing the active window, pointer and actions.
+- Record the focused window or [show several windows together](docs/multiseat.md#record-multiple-windows) with named cursors and action labels. Save the grid as an MP4 or PNG.
 
-![An agent scrolls through Documents in Nautilus, drag-selects three files, copies them to Pictures and renames Icon.png to Wayroom.png](assets/demo.gif)
+| Two agents in the background | Take over a window |
+| :---: | :---: |
+| [![Vega and Leo use separate cursors in Nautilus and Writer.](assets/demo.gif)](assets/demo.mp4) | [![A user enters a discount in Calc on the right, clicks Detach and returns to the chat.](assets/handoff.gif)](assets/handoff.mp4) |
+| A script simulates two agents working in one session. | A real agent waits while you edit a spreadsheet, then checks the result. |
+| [Watch the demo (27 s)](assets/demo.mp4) · [Walkthrough](docs/multiseat.md#demo-walkthrough) | [Watch the full session in real time (1:47)](assets/handoff.mp4) |
 
-*Recorded with Wayroom using a scripted MCP workflow at real-time playback speed.*
+Use `wayroom attach 1` to bring a running app onto your desktop. Click **Detach** to send it back to the background without closing it. An agent can [wait for you to finish](docs/usage.md) with `wayroom wait --detached 1`.
 
 ## Known limitations
 
-- **Apps run as you and can access your files.** Wayroom isolates graphical input and the clipboard by default. It provides no filesystem sandbox.
-- Single-instance apps may reuse an existing process. Use a separate browser profile when needed.
+- Some apps ignore a second cursor or share a single text caret. Check the [compatibility table](docs/multiseat.md#why-does-the-second-cursor-move-but-do-nothing) before retrying.
+- **Apps run as you and can access your files.** By default, Wayroom keeps the session’s clipboard separate from your desktop.
+- Some apps reuse a running process, so launching them again may open a window outside Wayroom. If the app supports multiple profiles or instances, start a separate one.
 - Some menus and canvases require screenshots because they expose few accessible controls.
 - The agent can drag and drop items within a single window only.
-- Wayroom does not display a floating preview of the file being dragged.
 
 ## Install
 

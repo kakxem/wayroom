@@ -21,6 +21,19 @@ wayroom --session demo attach 1
 wayroom --session demo detach 1
 ```
 
+An attached window has a small control at the top. Its number and color match the window in a grid recording. Drag the number to move the control out of the way. Click the arrow marked **Detach** to send the window back to the session and keep the app running.
+
+Attached windows show the same agent names, pointers and action labels as grid videos and grid PNGs. Ordinary single-window captures stay clean.
+
+To hand control to the user, attach the window and wait for them to press **Detach**.
+
+```sh
+wayroom --session demo attach 1
+wayroom --session demo wait --detached 1 --timeout-ms 60000
+```
+
+With MCP, call `wayroom_attach` and then `wayroom_wait_for_detach` with `{"id":1,"timeout_ms":60000}`. This waits for the window to return to the background, including when another client detaches it. It returns immediately if already detached. The default timeout is 60 seconds, configurable from 1 ms to one hour. A timeout leaves the window alone. A closed or missing window returns an error. The waiting MCP connection handles one request at a time. Other clients and the desktop stay responsive. Capture again before resuming input.
+
 Record the focused window with `wayroom --session demo record --duration 10 -o demo.mp4`. Stop the session and its apps with `wayroom session stop demo`.
 
 On a headless server, skip attach and detach. For example, test a terminal without a desktop:
@@ -54,22 +67,22 @@ To enable MCP, add this entry to a client that supports stdio. Use the absolute 
 }
 ```
 
-The CLI and MCP share a session when given the same name. Choose a different name per concurrent task. Omitting `--session` uses the shared default.
+The CLI and MCP share a session when given the same name. Omitting `--session` uses the shared default. To work side by side, start a separate MCP connection per agent with the same session name. By default, the first app launch or input batch on each connection reserves a pointer and keyboard. Some apps only accept the first seat. See [application compatibility and workarounds](multiseat.md#why-does-the-second-cursor-move-but-do-nothing).
 
 ### Record a test through MCP
 
-The 12 MCP tools include session management and recording. In one MCP connection, call the following tools in order. Each example shows the tool name and its arguments.
+The MCP tools include session management, seat allocation and recording. In one MCP connection, call the following tools in order. Each example shows the tool name and its arguments.
 
 ```text
 wayroom_session  {"action":"create","name":"demo"}
 wayroom_spawn    {"command":["foot","sh"],"wait_ms":5000}
-wayroom_record   {"action":"start","path":"/tmp/wayroom-demo.mp4","fps":30}
+wayroom_record   {"action":"start","path":"/tmp/wayroom-demo.mp4"}
 wayroom_act      {"id":1,"actions":[{"action":"type","text":"echo hello","submit":true}]}
 wayroom_record   {"action":"stop"}
 wayroom_session  {"action":"stop","name":"demo"}
 ```
 
-Choose an unused session name and a new absolute file path. Use the actual window ID from `wayroom_spawn`. Recording follows focus unless you pass a window `id`. Stop returns the finalized file path on the machine running Wayroom. Stopping a session closes its apps.
+Choose an unused session name and a new absolute file path. Use the actual window ID from `wayroom_spawn`. Recording follows focus by default. Pass `id` to stay on one window or `windows` for a grid. Stop returns the finalized file path on the machine running Wayroom. Stopping a session closes its apps.
 
 Use `wayroom_session` with `list` or `select` to switch between tasks. Recordings continue in their original sessions. [Session and recording options](#mcp-sessions-and-recordings).
 
@@ -91,7 +104,7 @@ The Wayland clipboard bridge is **isolated by default**, even for attached windo
 
 Use `isolated` to keep the two clipboards separate or `shared` for bidirectional sharing.
 
-Sharing depends on Wayland focus. Copies made in the background are not queued for export. All apps in one daemon share its internal clipboard. These settings control the bridge, not filesystem access or other IPC. Wayroom is not a security sandbox.
+Sharing depends on Wayland focus. Copies made in the background are not queued for export. For multiple agents, see [clipboard behavior across seats](multiseat.md#does-each-seat-have-its-own-clipboard). This setting controls only the desktop bridge. Apps can still use the filesystem and other IPC. Wayroom is not a security sandbox.
 
 ## Resource use
 
@@ -99,13 +112,21 @@ Each running session has a daemon. Its renderer starts on demand. After all wind
 
 In a local Linux test with two Nautilus windows, the daemon used about 24 MiB PSS and reported 70 MiB of DRM client VRAM. Sixteen seconds after closing both windows the renderer was still active and reported 47 MiB. These figures exclude the apps and host desktop. GPU counters may include shared buffers. They are observations on one machine, not minimum requirements.
 
+See [multiseat measurements](multiseat.md#comparing-the-single-seat-and-multiseat-builds) for the cost of running four agents and recording at 30 or 60 fps.
+
 ## Recording
 
-The window ID and title stay centered above the app. A small indicator follows the pointer for clicks, dragging, scrolling and keyboard actions. It stays centered below the pointer, flips above it near the bottom edge and moves into the header when there is no pointer. Check titles for sensitive information before sharing. [Watch the Nautilus demo](../assets/demo.mp4).
+By default, `wayroom record -o demo.mp4` follows focus and shows one window at a time, even with multiple seats. Use `wayroom record 7 -o fixed.mp4` to stay on window 7.
+
+To follow windows as they open and close, run `wayroom record --windows all --adaptive -o team.mp4` in the session. The [Nautilus and Writer demo](../assets/demo.mp4) uses this layout. To keep just two windows, replace `all` with their IDs from `wayroom status`, such as `1,2`. [Grid recording](multiseat.md#record-multiple-windows) also supports recent activity and filtering cursors by seat.
+
+For a PNG of the app alone use `wayroom capture 7 -o app.png` or `wayroom_capture` with `{"id":7}`. For an annotated PNG use `wayroom record --windows 7 -o annotated.png` or `wayroom_capture` with `{"windows":"7"}`. Choose `"windows":"all"` for a grid. Use an individual `id` capture before clicking at screenshot coordinates. An overview does not change the coordinate mapping of any window.
+
+In single-window mode the window ID and title stay centered above the app. A small indicator follows the pointer for clicks, dragging, scrolling and keyboard actions. It stays centered below the pointer, flips above it near the bottom edge and moves into the header when there is no pointer. Check titles for sensitive information before sharing.
 
 Hide individual overlays with `--no-cursor` (pointer and click effects), `--no-actions` (action icons and labels) or `--no-title` (window number and title). Combine them freely. For example, `wayroom record --no-actions --no-title -o demo.mp4` keeps only the pointer. The equivalent MCP start options are `"no_actions": true` and `"no_title": true`. Use `"no_cursor": true` to hide the pointer independently.
 
-When following focus, Wayroom briefly zooms and blends the two windows. Use `--no-transitions` or `"no_transitions": true` for direct cuts. This leaves cursor motion and labels alone. Fixed-window and clean recordings skip transitions.
+When following focus, Wayroom briefly zooms and blends the two windows. Use `--no-transitions` or `"no_transitions": true` for direct cuts. In a multi-window grid, windows grow and shrink by default. Direct cuts also disable the cursor handoff animation between windows. Positional fixed-window and clean recordings skip transitions.
 
 For short demos on CPU-constrained machines, try `wayroom record --deferred -o demo.mp4` or pass `"deferred": true` on MCP start. Wayroom saves changed application images and tracks the compositor’s input events. It draws the cursor, labels and transitions after you stop. The MP4 holds still images until the next visible change. Direct clicks can show an approach animation without sending extra pointer events to the app.
 
@@ -115,7 +136,7 @@ Wait for the process to finish or for the MCP stop response before opening the v
 
 For app-only video, use `wayroom record --clean -o demo.mp4` or pass `"clean": true` to `wayroom_record` on start. This hides Wayroom’s caption, cursor and action indicators. App menus, dialogs and sensitive content remain visible.
 
-Recording uses FFmpeg (included in the Nix wrapper) and writes silent 1280×720 MP4 files. The default sampling limit is 30 fps. Wayroom uses variable frame rate, so unchanged images stay on screen until the next update. Omit the ID to follow focus, or specify an ID to stay on one window. Start after opening a window. Use Ctrl+C to finalize. Live recording reuses one raw image file in a private runtime directory.
+Recording uses FFmpeg (included in the Nix wrapper) and writes silent 1280×720 MP4 files by default. Grid recordings can use `--adaptive` to fit the initial window layout. The default sampling limit is 60 fps. Wayroom uses variable frame rate, so unchanged images stay on screen until the next update. Omit the ID to follow focus, or specify an ID to stay on one window. Open a window first for single-window recording. Grids using `all` or `active` can start empty. Use Ctrl+C to finalize. Live recording reuses a private raw image file for each cached window. A grid keeps up to 32 MiB of these files and processes up to four additional images at a time.
 
 For H.264, the default codec, `auto` tries VA-API, NVENC, Vulkan, V4L2 M2M and finally libx264. Each probe sends FFmpeg the same I420 Matroska stream format used for recording, with a gap between frames. Use `--encoder v4l2` to select V4L2 M2M directly. Use `--device` to select a different VA-API render node. Use `--codec av1` for AV1 on supported VA-API, NVENC or Vulkan devices. It fails if no compatible encoder is available.
 
@@ -132,7 +153,7 @@ To encode H.264 in software (libx264, CRF 19), use `wayroom record --encoder cpu
 | `select` | Switch to a running `name`. Omit it to restore the initial connection. Recheck IDs and capture coordinates. |
 | `stop` | Stop a named daemon and its apps. Stopping the selected session restores the initial connection. |
 
-`wayroom_record` operates on the selected session. One MCP connection can run one recording per session concurrently. Start with `{"action":"start","path":"/tmp/demo.mp4"}` after opening a window. Supply a new absolute path on the server. Optional arguments are `id`, `fps` (1–60), `duration` (1–86400 seconds), `codec` (h264 or av1), `encoder` (auto, vaapi, nvenc, vulkan, v4l2 or cpu) and `device` (VA-API render node). The response identifies the chosen encoder after the first frame is captured.
+`wayroom_record` operates on the selected session. One MCP connection can run one recording per session concurrently. Start with `{"action":"start","path":"/tmp/demo.mp4"}` after opening a window. Supply a new absolute path on the server. For a [grid](multiseat.md#record-multiple-windows), add `"windows":"1,2","adaptive":true` instead of a single `id`. Other options include `fps` (1–120), `duration` (1–86400 seconds), `codec` (h264 or av1), `encoder` (auto, vaapi, nvenc, vulkan, v4l2 or cpu) and `device` (VA-API render node). The response identifies the chosen encoder after the first frame is captured.
 
 Use `{"action":"status"}` to check state. Switching sessions leaves the recording running. Switch back on the same connection and send `{"action":"stop"}` before stopping that session. Wait for `finished` before reading the MP4. A normal stdio disconnect finalizes open recordings and leaves the applications running. Another connection cannot manage those recordings. Explicitly stop before disconnecting to catch encoder errors.
 

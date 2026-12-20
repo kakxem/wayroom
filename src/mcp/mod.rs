@@ -107,7 +107,10 @@ fn request(sock: &std::path::Path, req: &IpcRequest, auto_start: bool, lease: Op
         }
     };
 
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    stream.set_read_timeout(Some(match req {
+        IpcRequest::WaitDetach { timeout_ms, .. } => Duration::from_millis((*timeout_ms).into()),
+        _ => Duration::from_secs(15),
+    }))?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     // A restart can reuse a seat ID even before the batch reads its first status.
@@ -128,7 +131,12 @@ fn request(sock: &std::path::Path, req: &IpcRequest, auto_start: bool, lease: Op
 
     let mut reader = BufReader::new(stream);
     let mut resp_line = String::new();
-    let n = reader.read_line(&mut resp_line)?;
+    let n = match reader.read_line(&mut resp_line) {
+        Err(err) if matches!(req, IpcRequest::WaitDetach { .. })
+            && matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) =>
+            bail!("timed out waiting for detach"),
+        result => result?,
+    };
     if n == 0 {
         bail!("wayroom daemon closed IPC connection without response");
     }

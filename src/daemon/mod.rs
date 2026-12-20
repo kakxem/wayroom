@@ -44,6 +44,7 @@ pub struct AppData {
     pub children: Vec<Child>,
     pub spawned_pgids: Vec<u32>,
     pub ipc_socket_path: PathBuf,
+    detach_waiters: Vec<(u64, UnixStream)>,
     pub fast_tick_running: bool,
     attached_click_deadline: std::time::Instant,
     motion_config: Option<tempfile::TempDir>,
@@ -234,6 +235,17 @@ impl AppData {
             }
         }
 
+        let compositor = &self.compositor;
+        for (id, stream) in self.detach_waiters.extract_if(.., |(id, _)| {
+            !compositor.find_window(*id).is_some_and(|w| w.attached)
+        }) {
+            let response = if compositor.find_window(id).is_some() {
+                IpcResponse::ok(IpcData::Handled)
+            } else {
+                IpcResponse::err(format!("window {id} closed before detaching"))
+            };
+            dispatch::write_ipc_response(stream, &response);
+        }
         self.redraw_attached_windows();
         self.ensure_fast_tick();
         let _ = self.display.flush_clients();
@@ -416,6 +428,7 @@ pub fn run_daemon() -> Result<()> {
         children: Vec::new(),
         spawned_pgids: Vec::new(),
         ipc_socket_path: ipc_socket_path.clone(),
+        detach_waiters: Vec::new(),
         fast_tick_running: false,
         attached_click_deadline: std::time::Instant::now(),
         motion_config: None,
@@ -487,6 +500,7 @@ pub fn run_daemon() -> Result<()> {
             Timer::from_duration(Duration::from_secs(1)),
             |_, _, app: &mut AppData| {
                 app.reap_children();
+                app.detach_waiters.retain(|(_, stream)| !crate::mcp::disconnected(stream));
                 app.compositor.expire_inputs();
                 app.compositor.reclaim_idle_xwayland();
                 app.compositor.reclaim_idle_gpu();

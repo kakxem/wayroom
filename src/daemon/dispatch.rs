@@ -1,6 +1,6 @@
 use super::*;
 
-fn write_ipc_response(mut stream: UnixStream, resp: &IpcResponse) {
+pub(super) fn write_ipc_response(mut stream: UnixStream, resp: &IpcResponse) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     if let Ok(mut line) = serde_json::to_string(resp) {
         line.push('\n');
@@ -63,6 +63,9 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
     let _ = app.display.dispatch_clients(&mut app.compositor);
 
     match req {
+        IpcRequest::WaitDetach { id, .. } if app.compositor.find_window(id).is_some_and(|w| w.attached) => {
+            app.detach_waiters.push((id, stream));
+        }
         IpcRequest::WindowInput { instance: Some(instance), .. }
         | IpcRequest::CaptureWindow { instance: Some(instance), .. } if instance != app.compositor.instance => {
             write_ipc_response(stream, &IpcResponse::err("session restarted during input"));
@@ -267,6 +270,10 @@ fn record_source(
 
 fn handle_sync_request(app: &mut AppData, req: IpcRequest, stream: &UnixStream) -> Result<IpcData> {
     match req {
+        IpcRequest::WaitDetach { id, .. } => {
+            app.compositor.find_window(id).with_context(|| format!("window {id} not found"))?;
+            Ok(IpcData::Handled)
+        }
         IpcRequest::AcquireSeat => app.compositor.acquire_seat(stream.try_clone()?),
         IpcRequest::Seats(command) => app.compositor.manage_seats(command),
         IpcRequest::RecordSource { id, path, size } => Ok(record_source(app, id, path, size)?

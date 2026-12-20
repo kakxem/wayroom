@@ -496,6 +496,15 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
             send_ipc(&IpcRequest::Attach { id, on_host_close })?;
             Ok(vec![text_json(&json!({ "ok": true, "attached": true, "id": id }))])
         }
+        "wayroom_wait_for_detach" => {
+            let id = req_u64(&args, "id")?;
+            let timeout_ms = opt_u32(&args, "timeout_ms")?.unwrap_or(60_000);
+            anyhow::ensure!((1..=3_600_000).contains(&timeout_ms), "timeout_ms must be 1..3600000");
+            send_ipc_with_autostart(&IpcRequest::WaitDetach { id, timeout_ms }, false)?;
+            cache.last_window_captures.remove(&id);
+            cache.last_focus = None;
+            Ok(vec![text_json(&json!({ "ok": true, "attached": false, "id": id }))])
+        }
         "wayroom_detach" => {
             let id = req_u64(&args, "id")?;
             send_ipc(&IpcRequest::Detach { id })?;
@@ -652,6 +661,18 @@ pub(super) fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "id": { "type": "integer" },
                     "on_host_close": { "type": "string", "enum": ["Detach", "Close"], "default": "Detach" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "wayroom_wait_for_detach",
+            "description": "Wait for the user to return an attached window. Already detached returns immediately. Closure or timeout is an error. Capture again before resuming input.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer" },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 3600000, "default": 60000 }
                 },
                 "required": ["id"]
             }

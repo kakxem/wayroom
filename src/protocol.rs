@@ -307,6 +307,7 @@ pub enum IpcRequest {
         #[serde(default)]
         on_host_close: AttachCloseAction,
     },
+    WaitDetach { id: u64, timeout_ms: u32 },
     Detach {
         id: u64,
     },

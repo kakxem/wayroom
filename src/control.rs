@@ -100,12 +100,17 @@ pub enum Control {
     Close {
         id: u64,
     },
+    /// Wait for a matching window or for an attached window to return to the background.
     Wait {
         #[arg(long)]
         app_id: Option<String>,
         #[arg(long)]
         title: Option<String>,
-        #[arg(long, default_value_t = 5000)]
+        /// Wait until this window is detached. Does not detach it.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["app_id", "title"])]
+        detached: Option<u64>,
+        /// Timeout in milliseconds (60000 with --detached).
+        #[arg(long, default_value_t = 5000, default_value_if("detached", clap::builder::ArgPredicate::IsPresent, "60000"))]
         timeout_ms: u64,
     },
     /// Record a window or follow the focused window in this session.
@@ -160,7 +165,11 @@ impl Control {
                     json!({"id":id,"width":width,"height":height,"capture":false}),
                 )
             }
+            Wait { detached: Some(id), timeout_ms, .. } => {
+                return mcp::cli_call("wayroom_wait_for_detach", json!({"id":id,"timeout_ms":timeout_ms}))
+            }
             Wait {
+                detached: None,
                 app_id,
                 title,
                 timeout_ms,

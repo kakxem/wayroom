@@ -42,7 +42,7 @@ def spawn(title):
 try:
     rpc('initialize', protocolVersion='2024-11-05', capabilities={})
     tools = rpc('tools/list')['tools']
-    assert {'wayroom_session', 'wayroom_record'} <= {tool['name'] for tool in tools}
+    assert {'wayroom_session', 'wayroom_record', 'wayroom_wait_for_detach'} <= {tool['name'] for tool in tools}
     record = next(tool for tool in tools if tool['name'] == 'wayroom_record')
     for key in ('clean', 'no_cursor', 'no_title', 'no_actions'):
         assert record['inputSchema']['properties'][key]['default'] is False
@@ -52,6 +52,13 @@ try:
         first, second, last = [str(Path(tmp, f'{i}.mp4')) for i in range(3)]
         assert call('session', action='create', name=a)['selected'] == a
         one = spawn(a)
+        assert call('wait_for_detach', id=one) == dict(ok=True, attached=False, id=one)
+        wait = [binary, '--session', a, 'wait', '--detached', str(one)]
+        assert json.loads(sp.check_output(wait)) == dict(ok=True, attached=False, id=one)
+        for flag in ('--app-id', '--title'):
+            assert sp.run([*wait, flag, a], capture_output=True).returncode == 2
+        call('wait_for_detach', id=one, timeout_ms=0, fail=True)
+        call('wait_for_detach', id=999, fail=True)
         # Foot reports actual button press, intermediate motion and release
         # through SGR mouse mode. The bad action must release both inputs.
         events = Path(tmp, "events")

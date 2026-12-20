@@ -94,10 +94,28 @@ fn blend_pixel(dst: &mut [u8], src: &[u8], opacity: f32) {
 }
 
 /// Builds a crisp 72x72 (@2x => 36x36 logical) premultiplied ABGR8888 (RGBA byte order)
-/// minimalist rounded-dart AI cursor with smooth SDF anti-aliasing and a futuristic soft glow.
+/// minimalist dart cursor with an antialiased outline.
 /// The logical pointer tip (hotspot) is at `(10.0, 10.0)`.
 fn build_ai_cursor_rgba(id: u64, active: bool, clicking: bool) -> Vec<u8> {
-    let [r, g, b] = window_palette(id).accent.map(f32::from);
+    cursor_rgba(id, None, active, clicking)
+}
+
+// Assign by seat number so colors survive window changes and reconnects.
+const SEAT_COLORS: [u32; 32] = [
+    0xffcf38, 0x3995ff, 0xb179ff, 0x36d68a, 0xff5964, 0x24d4e5, 0xff9635, 0xfa72c9,
+    0x9aca38, 0x727dff, 0x00b59a, 0xf06e37, 0xc76cdb, 0x62c3ff, 0xf7a4aa, 0xacda7a,
+    0xcf9d30, 0x386fd5, 0x9d49cf, 0x1aa651, 0xd83955, 0x009dbb, 0xe8750c, 0xde389c,
+    0xe2ed59, 0xa2acff, 0x71efd7, 0xffba93, 0xe3aaff, 0x9fe5ff, 0xff89a4, 0x77ed70,
+];
+
+pub(crate) fn cursor_rgba(id: u64, seat: Option<u64>, active: bool, clicking: bool) -> Vec<u8> {
+    let [r, g, b] = match seat {
+        Some(n @ 0..32) => {
+            let [_, r, g, b] = SEAT_COLORS[n as usize].to_be_bytes();
+            [r, g, b]
+        }
+        _ => window_palette(id).accent,
+    }.map(f32::from);
     let rim = |channel: f32| 255. - (255. - channel) * if clicking { 0.65 } else { 0.22 };
     const W: usize = 72;
     const H: usize = 72;
@@ -126,34 +144,21 @@ fn build_ai_cursor_rgba(id: u64, active: bool, clicking: bool) -> Vec<u8> {
 
             let mut layers = Layers::default();
 
-            // 1. Ambient glow when active/clicking, or subtle neutral drop shadow when parked/idle.
-            if d > -1.0 {
-                let gd = d.max(0.0);
-                if active || clicking {
-                    let sigma = if clicking { 4.8 } else { 3.6 };
-                    let glow_strength = if clicking { 0.72 } else { 0.52 };
-                    let glow_a = glow_strength * (-((gd / sigma).powi(2))).exp();
-                    layers.over(r, g, b, glow_a);
-                } else {
-                    // Subtle soft neutral shadow (no neon glow) when parked
-                    let sh_a = 0.26 * (-((gd / 2.2).powi(2))).exp();
-                    layers.over(10.0, 14.0, 22.0, sh_a);
-                }
-            }
-
-            // 2. Smooth glowing click ripple ring centered on the tip.
+            // The click ring is transient. Keep the pointer silhouette sharp.
             if clicking {
                 let tip_dist = ((lx - TIP_X).powi(2) + (ly - TIP_Y).powi(2)).sqrt();
                 let ring = (-(tip_dist - 6.8).powi(2) / (2.0 * 1.15 * 1.15)).exp();
                 layers.over(r, g, b, ring * 0.85);
             }
 
-            // 3. Anti-aliased luminous rim + sleek dark minimalist body (muted slate when parked).
+            // Antialiased rim and fill.
             let body_cov = 1.0 - smoothstep(-0.35, 0.35, d);
             if body_cov > 1e-4 {
                 let rim_t = smoothstep(-1.15, -0.35, d);
                 let sheen = (1.0 - ((lx - TIP_X + ly - TIP_Y) / 18.0).clamp(0.0, 1.0)) * 0.25;
-                let (base_r, base_g, base_b, rim_r, rim_g, rim_b) = if active || clicking {
+                let (base_r, base_g, base_b, rim_r, rim_g, rim_b) = if seat.is_some() {
+                    (r, g, b, 25., 30., 42.)
+                } else if active || clicking {
                     (
                         12.0 + 38.0 * sheen,
                         17.0 + 52.0 * sheen,
@@ -185,8 +190,10 @@ fn build_ai_cursor_rgba(id: u64, active: bool, clicking: bool) -> Vec<u8> {
     data
 }
 
-pub(super) fn build_ai_cursor_buffer(id: u64, active: bool, clicking: bool) -> MemoryRenderBuffer {
-    let data = build_ai_cursor_rgba(id, active, clicking);
+pub(super) fn build_ai_cursor_buffer(
+    id: u64, seat: Option<u64>, active: bool, clicking: bool,
+) -> MemoryRenderBuffer {
+    let data = cursor_rgba(id, seat, active, clicking);
     MemoryRenderBuffer::from_slice(
         &data,
         Fourcc::Abgr8888,
@@ -719,6 +726,13 @@ mod tests {
     }
 
     #[test]
+    fn cursor_colors_follow_seats_across_windows() {
+        let colors: std::collections::HashSet<_> = SEAT_COLORS.into_iter().collect();
+        assert_eq!(colors.len(), SEAT_COLORS.len());
+        assert_eq!(cursor_rgba(1, Some(1), false, false), cursor_rgba(2, Some(1), false, false));
+    }
+
+    #[test]
     fn ai_cursor_bitmap_renders_visible_pixels_and_click_ring() {
         let parked = build_ai_cursor_rgba(1, false, false);
         let idle = build_ai_cursor_rgba(1, true, false);
@@ -728,8 +742,10 @@ mod tests {
         assert_eq!(idle.len(), 72 * 72 * 4);
         let pixels = idle.as_chunks::<4>().0;
         assert!(pixels.iter().filter(|p| p[3] > 200).count() > 200, "solid cursor");
-        assert!(pixels.iter().filter(|p| (11..=200).contains(&p[3])).count() > 200, "cursor glow");
-        assert!(alpha_sum(&idle) > alpha_sum(&parked));
+        assert_ne!(idle, parked);
+        assert!(pixels.iter().enumerate().all(|(i, p)| {
+            ((18..=52).contains(&(i % 72)) && (18..=52).contains(&(i / 72))) || p[3] == 0
+        }), "no halo outside the dart");
         assert!(alpha_sum(&click) > alpha_sum(&idle));
     }
 

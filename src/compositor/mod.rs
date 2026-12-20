@@ -113,9 +113,12 @@ pub struct InnerWindow {
     pub commit_seq: u64,
     pub render_cache: Option<WindowRenderCache>,
     pub ai_cursor_from: Option<(f64, f64)>,
-    held: HeldInputs,
+    held: Vec<HeldInputs>,
     pub cursor_entered: Option<Instant>,
     pub cursor_exited: Option<Instant>,
+    // Single-window capture tracks the last pointer and action independently.
+    cursor_seat: usize,
+    action_seat: usize,
     pub ai_cursor_pos: Option<(f64, f64)>,
     pub ai_cursor_moved_at: Option<Instant>,
     pub ai_cursor_last_active: Option<Instant>,
@@ -140,7 +143,7 @@ pub(crate) fn glide_seconds(distance: f64) -> f64 {
 
 impl InnerWindow {
     pub fn recent_action(&self) -> Option<&str> {
-        if let Some(button) = self.held.button {
+        if let Some(button) = self.held[self.action_seat].button {
             if self.action_label.as_ref().is_some_and(|(_, label)| label == "Drag") {
                 return Some("Drag");
             }
@@ -238,7 +241,7 @@ impl InnerWindow {
     }
 
     pub fn action_alpha(&self) -> f32 {
-        if self.held.button.is_some() { return 1.; }
+        if self.held[self.action_seat].button.is_some() { return 1.; }
         self.action_label.as_ref().map_or(0., |(at, _)| {
             ((0.8 - at.elapsed().as_secs_f32()) / 0.18).clamp(0., 1.)
         })
@@ -299,6 +302,7 @@ impl InnerWindow {
         }));
         let popup_count = popups.len();
         WindowInfo {
+            seats: vec![],
             pointer: self.ai_cursor_pos.filter(|_| self.cursor_exited.is_none()),
             cursor_exiting: self.cursor_exited.is_some_and(|at| at.elapsed().as_secs_f64() < HANDOFF),
             overlay_active: self.ai_cursor_is_animating() || self.recent_action().is_some(),
@@ -317,10 +321,14 @@ impl InnerWindow {
     }
 }
 
+mod seats;
+use seats::InputSeat;
+
 pub struct WayroomState {
     pub display_handle: DisplayHandle,
     pub loop_handle: LoopHandle<'static, AppData>,
     pub start_time: Instant,
+    pub instance: crate::protocol::DaemonInstance,
     pub(crate) recording: crate::record::InputLog,
     pub socket_name: String,
     pub gpu: Option<GpuContext>,
@@ -340,6 +348,7 @@ pub struct WayroomState {
     pub output: Output,
     pub seat_state: SeatState<Self>,
     pub seat: Seat<Self>,
+    seats: Vec<InputSeat>,
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
     #[allow(dead_code)]
@@ -423,6 +432,18 @@ impl WayroomState {
         seat.add_keyboard(Default::default(), 200, 25)
             .context("failed adding virtual keyboard to inner seat0")?;
         seat.add_pointer();
+        let count = std::env::var("WAYROOM_SEATS").unwrap_or_else(|_| "1".into()).parse::<usize>()?;
+        anyhow::ensure!((1..=32).contains(&count), "WAYROOM_SEATS must be 1..32");
+        let mut seats = Vec::new();
+        for index in 0..count {
+            let device = if index == 0 { seat.clone() } else {
+                let mut extra = seat_state.new_wl_seat(&dh, format!("seat{index}"));
+                extra.add_keyboard(Default::default(), 200, 25)?;
+                extra.add_pointer();
+                extra
+            };
+            seats.push(InputSeat { generation: 0, presses: Default::default(), device, cursor: None, name: None, lease: None, preallocated: true });
+        }
 
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
@@ -440,6 +461,10 @@ impl WayroomState {
             display_handle: dh,
             loop_handle,
             start_time,
+            instance: crate::protocol::DaemonInstance {
+                started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_micros() as u64,
+                peer: None,
+            },
             recording: Default::default(),
             socket_name,
             gpu: None,
@@ -453,6 +478,7 @@ impl WayroomState {
             output_manager_state,
             output,
             seat_state,
+            seats,
             seat,
             data_device_state,
             primary_selection_state,
@@ -590,7 +616,9 @@ impl WayroomState {
             .iter()
             .map(|w| {
                 let is_focused = focused.as_ref().is_some_and(|f| f == w.wl_surface());
-                w.info(is_focused, &self.display_handle)
+                let mut info = w.info(is_focused, &self.display_handle);
+                info.seats = self.positions(w.id).collect();
+                info
             })
             .collect()
     }
@@ -835,7 +863,10 @@ impl WayroomState {
             layers: win.popup_layers(),
             scale: win.scale,
             id,
-            cursor: win.ai_cursor_overlay(),
+            cursors: match self.seat_cursors(id) {
+                Some(seats) => seats.into_iter().map(|(seat, cur)| (Some(seat), cur)).collect(),
+                None => win.ai_cursor_overlay().map(|cur| (None, cur)).into_iter().collect(),
+            },
             view,
         }))
     }
@@ -862,7 +893,7 @@ impl WayroomState {
         Ok(())
     }
 
-    pub fn focus_window_on_seat(&mut self, id: u64) -> Result<()> {
+    pub fn focus_window_on_seat(&mut self, seat: usize, id: u64) -> Result<()> {
         let Some(win) = self.find_window(id) else {
             bail!("window {id} not found");
         };
@@ -870,7 +901,10 @@ impl WayroomState {
         let serial = SERIAL_COUNTER.next_serial();
         let time = InputTime::now();
         for w in &self.windows {
-            let is_target = w.id == id;
+            let is_target = w.id == id || self.seats.iter().any(|a| {
+                a.device != self.seats[seat].device && a.device.get_keyboard().and_then(|k| k.current_focus())
+                    .is_some_and(|s| s == *w.wl_surface())
+            });
             if let Some(x) = w.window.x11_surface() {
                 // X11 routes pointer input by stacking order even for separate host windows.
                 if is_target && w.x11_popups.is_empty() {
@@ -891,7 +925,7 @@ impl WayroomState {
             });
             top.send_pending_configure();
         }
-        if let Some(pointer) = self.seat.get_pointer() {
+        if let Some(pointer) = self.seats[seat].device.get_pointer() {
             if pointer.is_grabbed() {
                 // Smithay clears pointer focus during native drag-and-drop.
                 // Keep the grab while routing input to its originating client.
@@ -903,7 +937,7 @@ impl WayroomState {
                 }
             }
         }
-        if let Some(kbd) = self.seat.get_keyboard() {
+        if let Some(kbd) = self.seats[seat].device.get_keyboard() {
             let same_client = kbd
                 .current_focus()
                 .as_ref()
@@ -920,6 +954,7 @@ impl WayroomState {
 
     fn hit_test_window(
         &self,
+        seat: usize,
         id: u64,
         x: f64,
         y: f64,
@@ -945,7 +980,7 @@ impl WayroomState {
             .map(|(s, loc)| (s, loc.to_f64()));
 
         // Chromium/Electron fallback if hit inside window geometry without active popup grab
-        let has_grab = self.seat.get_pointer().is_some_and(|p| p.is_grabbed());
+        let has_grab = self.seats[seat].device.get_pointer().is_some_and(|p| p.is_grabbed());
         if under.is_none()
             && !has_grab
             && x >= 0.0
@@ -966,7 +1001,7 @@ impl WayroomState {
         y: f64,
         time_msec: u32,
     ) -> Result<()> {
-        let (pt, under) = self.hit_test_window(id, x, y)?;
+        let (pt, under) = self.hit_test_window(0, id, x, y)?;
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.seat.get_pointer().unwrap();
         pointer.motion(
@@ -1005,9 +1040,9 @@ impl WayroomState {
     ) -> Result<()> {
         let pressed = press_serial.is_some();
         if pressed {
-            let _ = self.focus_window_on_seat(id);
+            let _ = self.focus_window_on_seat(0, id);
         }
-        let serial = SERIAL_COUNTER.next_serial();
+        let serial = self.seats[0].input_serial(pressed);
         if button_code == 0x110 {
             self.host_press = press_serial.map(|host| (id, serial, host));
             self.pending_move = None;
@@ -1096,14 +1131,14 @@ impl WayroomState {
         time_msec: u32,
     ) -> Result<()> {
         if pressed {
-            let _ = self.focus_window_on_seat(id);
+            let _ = self.focus_window_on_seat(0, id);
             if !self.host_held_keys.contains(&xkb_keycode) {
                 self.host_held_keys.push(xkb_keycode);
             }
         } else {
             self.host_held_keys.retain(|&k| k != xkb_keycode);
         }
-        let serial = SERIAL_COUNTER.next_serial();
+        let serial = self.seats[0].input_serial(pressed);
         let kbd = self.seat.get_keyboard().unwrap();
         let state = if pressed {
             BackendKeyState::Pressed
@@ -1219,26 +1254,48 @@ impl WayroomState {
     // A killed CLI cannot run its batch cleanup. Release the seat even when
     // the target has disappeared, without focusing a different window.
     pub fn expire_inputs(&mut self) {
+        self.reap_seats();
         for i in 0..self.windows.len() {
-            if self.windows[i].held.touched.is_some_and(|at| at.elapsed().as_secs() >= 60) {
-                self.release_inputs(i);
+            for seat in 0..self.seats.len() {
+                let held = &self.windows[i].held[seat];
+                if held.touched.is_some_and(|at| at.elapsed().as_secs() >= 60) {
+                    self.release_current(seat, i);
+                }
+            }
+        }
+    }
+
+    fn refocus_closed(&mut self, closed: &WlSurface, next: Option<WlSurface>) {
+        for i in 0..self.seats.len() {
+            if let Some(kbd) = self.seats[i].device.get_keyboard() {
+                if kbd.current_focus().as_ref() == Some(closed) {
+                    kbd.set_focus(self, next.clone(), SERIAL_COUNTER.next_serial());
+                }
             }
         }
     }
 
     fn release_inputs(&mut self, index: usize) {
-        let held = std::mem::take(&mut self.windows[index].held);
+        let id = self.windows[index].id;
+        for seat in 0..self.seats.len() {
+            self.seats[seat].forget_window(id);
+            self.release_current(seat, index);
+        }
+    }
+
+    pub(crate) fn release_current(&mut self, seat: usize, index: usize) {
+        let held = std::mem::take(&mut self.windows[index].held[seat]);
         if let Some(button) = held.button {
             let win = &mut self.windows[index];
-            win.action_label = None;
-            win.ai_cursor_last_click = None;
+            if win.action_seat == seat { win.action_label = None; }
+            if win.cursor_seat == seat { win.ai_cursor_last_click = None; }
             if self.recording.active() {
                 self.recording.push(crate::protocol::RecordedInput {
                     micros: self.start_time.elapsed().as_micros() as u64,
                     id: win.id, point: None, glide: false, held: false, click: false, label: None,
                 });
             }
-            let pointer = self.seat.get_pointer().unwrap();
+            let pointer = self.seats[seat].device.get_pointer().unwrap();
             pointer.button(self, &ButtonEvent {
                 button: button.to_evdev_code(), state: ButtonState::Released,
                 serial: SERIAL_COUNTER.next_serial(), time: InputTime::now(),
@@ -1246,20 +1303,20 @@ impl WayroomState {
             pointer.frame(self);
         }
         for code in held.keys.into_iter().rev() {
-            self.seat.get_keyboard().unwrap().input(self, Keycode::new(code + 8),
+            self.seats[seat].device.get_keyboard().unwrap().input(self, Keycode::new(code + 8),
                 BackendKeyState::Released, SERIAL_COUNTER.next_serial(), InputTime::now(),
                 |_, _, _| FilterResult::<()>::Forward);
         }
     }
 
-    pub fn inject_window_input(&mut self, id: u64, event: WindowInputEvent) -> Result<()> {
-        self.focus_window_on_seat(id)?;
+    fn inject_window_input(&mut self, seat: usize, id: u64, event: WindowInputEvent) -> Result<crate::protocol::RecordedInput> {
+        self.focus_window_on_seat(seat, id)?;
         let win = self.find_window_mut(id).unwrap();
-        if win.held.button.is_some() || !win.held.keys.is_empty() {
-            win.held.touched = Some(Instant::now());
+        if win.held[seat].button.is_some() || !win.held[seat].keys.is_empty() {
+            win.held[seat].touched = Some(Instant::now());
         }
         let label = if let WindowInputEvent::KeyCombo { keycode, mut modifiers } = event {
-            for code in &win.held.keys {
+            for code in &win.held[seat].keys {
                 match code {
                     29 | 97 => modifiers.ctrl = true,
                     42 | 54 => modifiers.shift = true,
@@ -1272,8 +1329,8 @@ impl WayroomState {
         } else {
             crate::record::action_label(&event)
         };
-        let held = win.held.button.is_some();
-        let recording = self.recording.active().then(|| {
+        let held = win.held[seat].button.is_some();
+        let input = {
             use WindowInputEvent::*;
             let point = match &event {
                 PointerStep{x,y} | PointerMotion{x,y} | PointerButton{x,y,..}
@@ -1288,13 +1345,13 @@ impl WayroomState {
                 held:down, click:pressed || matches!(event,PointerClick{..}),
                 label:if held && point.is_some() && down { Some("Drag".into()) } else { label.clone() },
             }
-        });
+        };
         if let Some(label) = label {
             let win = self.find_window_mut(id).unwrap();
             win.action_label = Some((Instant::now(), label));
         }
         let time = InputTime::now();
-        let pointer = self.seat.get_pointer().unwrap();
+        let pointer = self.seats[seat].device.get_pointer().unwrap();
 
         match event {
             WindowInputEvent::PointerMotion { x, y } | WindowInputEvent::PointerStep { x, y } => {
@@ -1306,7 +1363,7 @@ impl WayroomState {
                     win.ai_cursor_from = None;
                     win.ai_cursor_moved_at = None;
                 }
-                let (pt, under) = self.hit_test_window(id, x, y)?;
+                let (pt, under) = self.hit_test_window(seat, id, x, y)?;
                 let serial = SERIAL_COUNTER.next_serial();
                 pointer.motion(
                     self,
@@ -1326,7 +1383,7 @@ impl WayroomState {
                 state,
             } => {
                 self.record_ai_pointer(id, x, y, false);
-                let (pt, under) = self.hit_test_window(id, x, y)?;
+                let (pt, under) = self.hit_test_window(seat, id, x, y)?;
                 let serial1 = SERIAL_COUNTER.next_serial();
                 pointer.motion(
                     self,
@@ -1340,13 +1397,13 @@ impl WayroomState {
                 pointer.frame(self);
 
                 let win = self.find_window_mut(id).unwrap();
-                win.held.button = matches!(state, KeyState::Pressed).then_some(button);
-                win.held.touched = Some(Instant::now());
+                win.held[seat].button = matches!(state, KeyState::Pressed).then_some(button);
+                win.held[seat].touched = Some(Instant::now());
                 win.ai_cursor_from = None;
                 win.ai_cursor_moved_at = None;
-                win.ai_cursor_last_click = win.held.button.map(|_| win.cursor_arrival());
+                win.ai_cursor_last_click = win.held[seat].button.map(|_| win.cursor_arrival());
                 win.action_label = None;
-                let serial2 = SERIAL_COUNTER.next_serial();
+                let serial2 = self.seats[seat].input_serial(matches!(state, KeyState::Pressed));
                 pointer.button(
                     self,
                     &ButtonEvent {
@@ -1368,7 +1425,7 @@ impl WayroomState {
                 count,
             } => {
                 self.record_ai_pointer(id, x, y, true);
-                let (pt, under) = self.hit_test_window(id, x, y)?;
+                let (pt, under) = self.hit_test_window(seat, id, x, y)?;
                 let serial1 = SERIAL_COUNTER.next_serial();
                 pointer.motion(
                     self,
@@ -1383,7 +1440,7 @@ impl WayroomState {
 
                 let code = button.to_evdev_code();
                 for _ in 0..count.max(1) {
-                    let s_press = SERIAL_COUNTER.next_serial();
+                    let s_press = self.seats[seat].input_serial(true);
                     pointer.button(
                         self,
                         &ButtonEvent {
@@ -1418,7 +1475,7 @@ impl WayroomState {
             } => {
                 // Synchronous fallback; daemon handles PointerDrag smoothly with a calloop Timer.
                 self.inject_window_input(
-                    id,
+                    seat, id,
                     WindowInputEvent::PointerButton {
                         x: from_x,
                         y: from_y,
@@ -1427,9 +1484,9 @@ impl WayroomState {
                     },
                 )?;
                 self.mark_drag_step(id);
-                self.inject_window_input(id, WindowInputEvent::PointerMotion { x: to_x, y: to_y })?;
+                self.inject_window_input(seat, id, WindowInputEvent::PointerMotion { x: to_x, y: to_y })?;
                 self.inject_window_input(
-                    id,
+                    seat, id,
                     WindowInputEvent::PointerButton {
                         x: to_x,
                         y: to_y,
@@ -1440,7 +1497,7 @@ impl WayroomState {
             }
             WindowInputEvent::PointerScroll { x, y, dx, dy } => {
                 self.record_ai_pointer(id, x, y, false);
-                let (pt, under) = self.hit_test_window(id, x, y)?;
+                let (pt, under) = self.hit_test_window(seat, id, x, y)?;
                 let serial1 = SERIAL_COUNTER.next_serial();
                 pointer.motion(
                     self,
@@ -1470,13 +1527,13 @@ impl WayroomState {
             WindowInputEvent::Key { keycode, state } => {
                 if keycode > 767 { bail!("invalid keycode"); }
                 let win = self.find_window_mut(id).unwrap();
-                win.held.touched = Some(Instant::now());
+                win.held[seat].touched = Some(Instant::now());
                 match state {
-                    KeyState::Pressed => win.held.keys.push(keycode),
-                    KeyState::Released => win.held.keys.retain(|k| *k != keycode),
+                    KeyState::Pressed => win.held[seat].keys.push(keycode),
+                    KeyState::Released => win.held[seat].keys.retain(|k| *k != keycode),
                 }
-                let serial = SERIAL_COUNTER.next_serial();
-                let kbd = self.seat.get_keyboard().unwrap();
+                let serial = self.seats[seat].input_serial(matches!(state, KeyState::Pressed));
+                let kbd = self.seats[seat].device.get_keyboard().unwrap();
                 kbd.input(
                     self,
                     Keycode::new(keycode + 8),
@@ -1490,27 +1547,27 @@ impl WayroomState {
                 );
             }
             WindowInputEvent::KeyCombo { keycode, modifiers } => {
-                self.send_key_combo_evdev(keycode, modifiers)?;
+                self.send_key_combo_evdev(seat, keycode, modifiers)?;
             }
             WindowInputEvent::TypeText { text, submit } => {
-                self.type_text(&text)?;
+                self.type_text(seat, &text)?;
                 if submit {
-                    self.send_key_combo_evdev(28, Modifiers::default())?;
+                    self.send_key_combo_evdev(seat, 28, Modifiers::default())?;
                 }
             }
         }
 
-        if let Some(input) = recording {
-            self.recording.push(input);
+        if self.recording.active() {
+            self.recording.push(input.clone());
         }
         if let Some(win) = self.find_window_mut(id) {
             win.dirty = true;
             win.needs_frame_callback = true;
         }
-        Ok(())
+        Ok(input)
     }
 
-    fn send_key_combo_evdev(&mut self, evdev_keycode: u32, mods: Modifiers) -> Result<()> {
+    fn send_key_combo_evdev(&mut self, seat: usize, evdev_keycode: u32, mods: Modifiers) -> Result<()> {
         let mut mod_codes = Vec::new();
         if mods.ctrl {
             mod_codes.push(29 + 8);
@@ -1525,7 +1582,7 @@ impl WayroomState {
             mod_codes.push(125 + 8);
         }
 
-        let kbd = self.seat.get_keyboard().unwrap();
+        let kbd = self.seats[seat].device.get_keyboard().unwrap();
         for &mc in &mod_codes {
             let s = SERIAL_COUNTER.next_serial();
             kbd.input(
@@ -1537,7 +1594,7 @@ impl WayroomState {
                 |_, _, _| FilterResult::<()>::Forward,
             );
         }
-        let s_press = SERIAL_COUNTER.next_serial();
+        let s_press = self.seats[seat].input_serial(true);
         kbd.input(
             self,
             Keycode::new(evdev_keycode + 8),
@@ -1569,8 +1626,8 @@ impl WayroomState {
         Ok(())
     }
 
-    fn type_text(&mut self, text: &str) -> Result<()> {
-        let kbd = self.seat.get_keyboard().unwrap();
+    fn type_text(&mut self, seat: usize, text: &str) -> Result<()> {
+        let kbd = self.seats[seat].device.get_keyboard().unwrap();
         let char_map: HashMap<char, (u32, bool, bool)> = kbd.with_xkb_state(self, |ctx| {
             let xkb = ctx.xkb().lock().unwrap();
             let layout = xkb.active_layout().0;
@@ -1641,7 +1698,7 @@ impl WayroomState {
                     |_, _, _| FilterResult::<()>::Forward,
                 );
             }
-            let s1 = SERIAL_COUNTER.next_serial();
+            let s1 = self.seats[seat].input_serial(true);
             kbd.input(
                 self,
                 Keycode::new(xkb_kc),

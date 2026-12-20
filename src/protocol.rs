@@ -228,6 +228,16 @@ pub enum CaptureSize {
     Video { title: bool },
 }
 
+// The daemon checks its start time. The client also binds input to the
+// kernel-reported peer, including for old daemons that ignore new JSON fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DaemonInstance {
+    pub started: u64,
+    #[serde(skip)]
+    pub peer: Option<rustix::process::Pid>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", content = "args")]
 pub enum IpcRequest {
@@ -244,6 +254,8 @@ pub enum IpcRequest {
     },
     StopSession,
     Status,
+    AcquireSeat,
+    Seats(crate::control::SeatCommand),
     Spawn {
         command: Vec<String>,
         #[serde(default)]
@@ -258,6 +270,8 @@ pub enum IpcRequest {
         preset: Option<String>,
     },
     CaptureWindow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<DaemonInstance>,
         id: u64,
         path: String,
         #[serde(default)]
@@ -269,6 +283,10 @@ pub enum IpcRequest {
         max_elements: Option<usize>,
     },
     WindowInput {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<DaemonInstance>,
+        #[serde(default, skip_serializing_if = "is_default_seat")]
+        seat: usize,
         id: u64,
         event: WindowInputEvent,
     },
@@ -290,8 +308,24 @@ pub enum IpcRequest {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeatPosition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub seat: usize,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub age_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+fn is_default_seat(id: &usize) -> bool { *id == 0 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowInfo {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<SeatPosition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer: Option<(f64,f64)>,
     #[serde(default)]
@@ -343,6 +377,8 @@ pub struct RecordedInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<DaemonInstance>,
     pub wayland_display: String,
     pub x11_display: Option<String>,
     pub host_wayland_display: Option<String>,
@@ -361,6 +397,8 @@ pub struct SpawnResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<DaemonInstance>,
     pub path: String,
     pub width: u32,
     pub height: u32,
@@ -384,6 +422,7 @@ pub struct AccessibleElement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data")]
 pub enum IpcData {
+    Seats(Vec<usize>),
     RecordPoll {
         now: u64,
         windows: Vec<WindowInfo>,
@@ -398,6 +437,7 @@ pub enum IpcData {
     },
     FramePending,
     Handled,
+    SharedWindow { seats: Vec<usize> },
     Status(DaemonStatus),
     Spawn(SpawnResult),
     Capture(CaptureResult),
@@ -594,7 +634,7 @@ mod tests {
             json!({"op":"Attach","args":{"id":3,"on_host_close":"Detach"}}),
             json!({"op":"WindowInput","args":{"id":3,"event":{"kind":"TypeText",
                 "payload":{"text":"hello","submit":true}}}}),
-            json!({"op":"WindowInput","args":{"id":3,"event":{"kind":"PointerDrag",
+            json!({"op":"WindowInput","args":{"id":3,"seat":4,"event":{"kind":"PointerDrag",
                 "payload":{"from_x":10.0,"from_y":20.0,"to_x":100.0,"to_y":200.0,
                     "button":"Left","steps":10,"step_delay_ms":8}}}}),
         ] {

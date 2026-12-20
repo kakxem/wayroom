@@ -27,6 +27,9 @@ use crate::protocol::{AttachCloseAction, IpcData, IpcRequest};
 struct Cli {
     #[arg(long, global=true)]
     session: Option<String>,
+    /// Native input seat for CLI actions or this MCP connection.
+    #[arg(long, global=true, value_parser=clap::value_parser!(u8).range(0..32))]
+    seat: Option<u8>,
     /// Request reduced GTK animations for new sessions or a specific launch.
     #[arg(long, global=true)]
     reduce_motion: bool,
@@ -160,6 +163,7 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(id) = cli.seat { std::env::set_var("WAYROOM_SEAT", id.to_string()); }
     if let Some(name) = cli.session { control::select(&name)?; }
     if cli.reduce_motion && !matches!(cli.command, Commands::Spawn(_) | Commands::Run {..}) {
         std::env::set_var("WAYROOM_REDUCE_MOTION","1");

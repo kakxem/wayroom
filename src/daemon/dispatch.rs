@@ -11,6 +11,24 @@ fn write_ipc_response(mut stream: UnixStream, resp: &IpcResponse) {
 
 const MAX_IPC_LINE_BYTES: u64 = 256 * 1024;
 
+fn cancelled(app: &mut AppData, seat: usize, generation: u64, stream: &mut Option<UnixStream>, drag: Option<u64>) -> bool {
+    app.compositor.reap_seat(seat);
+    if app.compositor.seat_generation(seat) != generation {
+        if let Some(s) = stream.take() {
+            write_ipc_response(s, &IpcResponse::err("seat released"));
+        }
+    } else if stream.as_ref().is_some_and(crate::mcp::disconnected) {
+        // A manual CLI seat has no lease. Release its drag without moving focus.
+        if let Some(i) = drag.and_then(|id| app.compositor.windows.iter().position(|w| w.id == id)) {
+            app.compositor.release_current(seat, i);
+        }
+    } else {
+        return false;
+    }
+    app.flush_side_effects();
+    true
+}
+
 pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -45,7 +63,13 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
     let _ = app.display.dispatch_clients(&mut app.compositor);
 
     match req {
+        IpcRequest::WindowInput { instance: Some(instance), .. }
+        | IpcRequest::CaptureWindow { instance: Some(instance), .. } if instance != app.compositor.instance => {
+            write_ipc_response(stream, &IpcResponse::err("session restarted during input"));
+        }
         IpcRequest::WindowInput {
+            instance: _,
+            seat,
             id,
             event:
                 crate::protocol::WindowInputEvent::PointerClick {
@@ -57,7 +81,8 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
         } if app.compositor.find_window(id).is_some_and(|w| w.attached) => {
             // When attached to the host desktop, glide the visual AI cursor to (x, y) first
             // so the user sees where it moves & hovers before the click closes a popup/menu.
-            if let Err(err) = app.compositor.inject_window_input(
+            let result = app.compositor.entry_result(seat, id);
+            if let Err(err) = app.compositor.inject_seat_input(seat,
                 id,
                 crate::protocol::WindowInputEvent::PointerMotion { x, y },
             ) {
@@ -70,11 +95,15 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
             // Keep clicks in request order across the shared pointer seat.
             let arrival = app.compositor.find_window(id).unwrap().cursor_arrival();
             app.attached_click_deadline = arrival.max(app.attached_click_deadline + Duration::from_millis(1));
+            let generation = app.compositor.seat_generation(seat);
             let mut stream_opt = Some(stream);
             if let Err(err) = app.loop_handle.insert_source(
                 Timer::from_deadline(app.attached_click_deadline),
                 move |_, _, app: &mut AppData| {
-                    let res = app.compositor.inject_window_input(
+                    if cancelled(app, seat, generation, &mut stream_opt, None) {
+                        return TimeoutAction::Drop;
+                    }
+                    let res = app.compositor.inject_seat_input(seat,
                         id,
                         crate::protocol::WindowInputEvent::PointerClick {
                             x,
@@ -86,7 +115,7 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
                     app.flush_side_effects();
                     if let Some(s) = stream_opt.take() {
                         match res {
-                            Ok(()) => write_ipc_response(s, &IpcResponse::ok(IpcData::Handled)),
+                            Ok(()) => write_ipc_response(s, &IpcResponse::ok(result.clone())),
                             Err(err) => {
                                 write_ipc_response(s, &IpcResponse::err(format!("{err:#}")))
                             }
@@ -96,7 +125,7 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
                 },
             ) {
                 warn!("failed inserting glide-click timer: {err:?}");
-                let _ = app.compositor.inject_window_input(
+                let _ = app.compositor.inject_seat_input(seat,
                     id,
                     crate::protocol::WindowInputEvent::PointerClick {
                         x,
@@ -107,9 +136,10 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
                 );
                 app.flush_side_effects();
             }
-            return;
         }
         IpcRequest::WindowInput {
+            instance: _,
+            seat,
             id,
             event:
                 crate::protocol::WindowInputEvent::PointerDrag {
@@ -122,7 +152,8 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
                     step_delay_ms,
                 },
         } => {
-            if let Err(err) = app.compositor.inject_window_input(
+            let result = app.compositor.entry_result(seat, id);
+            if let Err(err) = app.compositor.inject_seat_input(seat,
                 id,
                 crate::protocol::WindowInputEvent::PointerButton {
                     x: from_x,
@@ -140,18 +171,22 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
             let total_steps = steps.clamp(1, 60);
             let delay = Duration::from_millis(step_delay_ms.clamp(1, 50));
             let mut step = 1u32;
+            let generation = app.compositor.seat_generation(seat);
             let mut stream_opt = Some(stream);
             if let Err(err) = app.loop_handle.insert_source(
                 Timer::from_duration(delay),
                 move |_, _, app: &mut AppData| {
+                    if cancelled(app, seat, generation, &mut stream_opt, Some(id)) {
+                        return TimeoutAction::Drop;
+                    }
                     let t = f64::from(step) / f64::from(total_steps);
                     let cur_x = from_x + (to_x - from_x) * t;
                     let cur_y = from_y + (to_y - from_y) * t;
-                    if let Err(err) = app.compositor.inject_window_input(
+                    if let Err(err) = app.compositor.inject_seat_input(seat,
                         id,
                         crate::protocol::WindowInputEvent::PointerMotion { x: cur_x, y: cur_y },
                     ) {
-                        let _ = app.compositor.inject_window_input(
+                        let _ = app.compositor.inject_seat_input(seat,
                             id,
                             crate::protocol::WindowInputEvent::PointerButton {
                                 x: cur_x,
@@ -168,7 +203,7 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
                     }
                     app.flush_side_effects();
                     if step >= total_steps {
-                        let res = app.compositor.inject_window_input(
+                        let res = app.compositor.inject_seat_input(seat,
                             id,
                             crate::protocol::WindowInputEvent::PointerButton {
                                 x: to_x,
@@ -180,7 +215,7 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
                         app.flush_side_effects();
                         if let Some(s) = stream_opt.take() {
                             match res {
-                                Ok(()) => write_ipc_response(s, &IpcResponse::ok(IpcData::Handled)),
+                                Ok(()) => write_ipc_response(s, &IpcResponse::ok(result.clone())),
                                 Err(err) => {
                                     write_ipc_response(s, &IpcResponse::err(format!("{err:#}")))
                                 }
@@ -192,7 +227,7 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
                     TimeoutAction::ToDuration(delay)
                 },
             ) {
-                let _ = app.compositor.inject_window_input(
+                let _ = app.compositor.inject_seat_input(seat,
                     id,
                     crate::protocol::WindowInputEvent::PointerButton {
                         x: from_x,
@@ -204,10 +239,9 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
                 app.flush_side_effects();
                 warn!("failed inserting window drag timer: {err:?}");
             }
-            return;
         }
         other => {
-            let resp = match handle_sync_request(app, other) {
+            let resp = match handle_sync_request(app, other, &stream) {
                 Ok(data) => IpcResponse::ok(data),
                 Err(err) => IpcResponse::err(format!("{err:#}")),
             };
@@ -217,8 +251,10 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
     }
 }
 
-fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
+fn handle_sync_request(app: &mut AppData, req: IpcRequest, stream: &UnixStream) -> Result<IpcData> {
     match req {
+        IpcRequest::AcquireSeat => app.compositor.acquire_seat(stream.try_clone()?),
+        IpcRequest::Seats(command) => app.compositor.manage_seats(command),
         IpcRequest::RecordSource { id, path, size } => {
             if app.compositor.find_window(id).is_none() {
                 return Ok(IpcData::FramePending);
@@ -270,6 +306,7 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
                 .map(|h| h.host_display.clone())
                 .or_else(discover_host_wayland_display);
             Ok(IpcData::Status(DaemonStatus {
+                instance: Some(app.compositor.instance),
                 wayland_display: app.compositor.socket_name.clone(),
                 x11_display: app.compositor.x11_display(),
                 host_wayland_display,
@@ -398,11 +435,12 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
                 x11_display,
             }))
         }
-        IpcRequest::CaptureWindow { id, path, max_dim } => {
+        IpcRequest::CaptureWindow { id, path, max_dim, .. } => {
             let cap = app.compositor.capture_window(id, max_dim)?
                 .context("window has no renderable elements yet")?;
             write_png_rgba8(Path::new(&path), cap.width, cap.height, &cap.rgba)?;
             Ok(IpcData::Capture(crate::protocol::CaptureResult {
+                instance: Some(app.compositor.instance),
                 path,
                 width: cap.width,
                 height: cap.height,
@@ -418,9 +456,10 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
             // Clients query AT-SPI2 out-of-process using `DaemonStatus.a11y_bus_address` + `WindowInfo.pid`.
             Ok(IpcData::Elements(Vec::new()))
         }
-        IpcRequest::WindowInput { id, event } => {
-            app.compositor.inject_window_input(id, event)?;
-            Ok(IpcData::Handled)
+        IpcRequest::WindowInput { seat, id, event, .. } => {
+            let result = app.compositor.entry_result(seat, id);
+            app.compositor.inject_seat_input(seat, id, event)?;
+            Ok(result)
         }
         IpcRequest::WindowResize { id, width, height } => {
             app.compositor.resize_window(id, width, height)?;

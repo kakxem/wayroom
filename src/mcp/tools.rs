@@ -1,4 +1,13 @@
 use super::*;
+use crate::protocol::DaemonStatus;
+
+fn status(instance: Option<DaemonInstance>) -> Result<DaemonStatus> {
+    let IpcData::Status(st) = send_ipc_with_autostart(&IpcRequest::Status, instance.is_none())? else {
+        bail!("missing status")
+    };
+    anyhow::ensure!(instance.is_none() || instance == st.instance, "session restarted during input");
+    Ok(st)
+}
 
 fn parse_key(key: &Value, explicit: Option<&Value>) -> Result<(u32, Modifiers)> {
     let Some((prefix, base)) = key.as_str().and_then(|s| s.rsplit_once('+')) else {
@@ -24,18 +33,17 @@ fn parse_key(key: &Value, explicit: Option<&Value>) -> Result<(u32, Modifiers)> 
 
 pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value) -> Result<Vec<Value>> {
     match name {
+        "wayroom_seat" => {
+            if args["action"] == "release" { cache.last_focus = None; }
+            cache.seats.call(&args)
+        },
         "wayroom_session" => management::session(cache, &args),
         "wayroom_record" => cache.management.record(&args),
         "wayroom_observe" => {
             let id=req_u64(&args,"id")?;
-            Ok(vec![text_json(&json!({"id":id,"elements":observe(id,&args)?}))])
+            Ok(vec![text_json(&json!({"id":id,"elements":observe(&status(None)?,id,&args)?}))])
         }
-        "wayroom_status" => {
-            let IpcData::Status(status) = send_ipc(&IpcRequest::Status)? else {
-                bail!("unexpected IPC response for Status");
-            };
-            Ok(vec![text_json(&status)])
-        }
+        "wayroom_status" => Ok(vec![text_json(&status(None)?)]),
         "wayroom_spawn" => {
             let command: Vec<String> = serde_json::from_value(
                 args.get("command")
@@ -76,12 +84,10 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                 .unwrap_or(500)
                 .min(30_000);
 
-            let prev_ids: Vec<u64> = match send_ipc(&IpcRequest::Status)? {
-                IpcData::Status(st) => st.windows.into_iter().map(|w| w.id).collect(),
-                _ => Vec::new(),
-            };
+            let seat = cache.seats.current()?;
+            let prev_ids: Vec<_> = cache.seats.status(seat)?.windows.into_iter().map(|w| w.id).collect();
 
-            let IpcData::Spawn(spawn) = send_ipc(&IpcRequest::Spawn {
+            let IpcData::Spawn(spawn) = cache.seats.send(seat, &IpcRequest::Spawn {
                 command,
                 env,
                 width,
@@ -97,17 +103,11 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
             if wait_ms > 0 {
                 let deadline = Instant::now() + Duration::from_millis(wait_ms);
                 loop {
-                    if let Ok(IpcData::Status(st)) = send_ipc(&IpcRequest::Status) {
-                        new_windows = st
-                            .windows
-                            .into_iter()
-                            .filter(|w| !prev_ids.contains(&w.id) && w.width > 0 && w.height > 0)
-                            .collect();
-                        if !new_windows.is_empty() {
-                            break;
-                        }
-                    }
-                    if Instant::now() >= deadline {
+                    new_windows = cache.seats.status(seat)?.windows
+                        .into_iter()
+                        .filter(|w| !prev_ids.contains(&w.id) && w.width > 0 && w.height > 0)
+                        .collect();
+                    if !new_windows.is_empty() || Instant::now() >= deadline {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -131,9 +131,7 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
             loop {
-                let IpcData::Status(st) = send_ipc(&IpcRequest::Status)? else {
-                    bail!("unexpected IPC response for Status");
-                };
+                let st = status(None)?;
                 let matched = st.windows.iter().find(|w| {
                     w.width > 0
                         && w.height > 0
@@ -165,35 +163,47 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                 .unwrap_or_else(|| cache.next_tmp_path(&format!("win-{id}")));
             let path = std::path::absolute(path)?.to_string_lossy().into_owned();
             let max_dim = Some(opt_u32(&args, "max_dim")?.unwrap_or(1280));
-            let IpcData::Capture(cap) = send_ipc(&IpcRequest::CaptureWindow { id, path, max_dim })?
+            let IpcData::Capture(cap) = send_ipc(&IpcRequest::CaptureWindow { id, path, max_dim, instance: None })?
             else {
                 bail!("unexpected IPC response for CaptureWindow");
             };
             cache.last_window_captures.insert(id, cap.clone());
             capture_to_mcp_content(&cap)
         }
-        "wayroom_act" => {
+        "wayroom_act" => gesture::Gesture::run(|gesture| {
             let default_id = args.get("id").and_then(|v| v.as_u64());
             let steps = args
                 .get("actions")
                 .or_else(|| args.get("steps"))
                 .and_then(|v| v.as_array())
                 .context("missing required array argument: actions")?;
-            let mut gesture = gesture::Gesture::default();
-            let mut pointers = HashMap::new();
-            let prev_commit_seqs: HashMap<u64, u64> = match send_ipc(&IpcRequest::Status) {
-                Ok(IpcData::Status(st)) => st
-                    .windows
-                    .into_iter()
-                    .map(|w| {
-                        if !w.cursor_exiting {
-                            if let Some(p) = w.pointer { pointers.insert(w.id, p); }
-                        }
-                        (w.id, w.commit_seq)
-                    })
-                    .collect(),
-                _ => HashMap::new(),
+            let seat = match opt_u32(&args, "seat")? {
+                Some(id) => id as usize,
+                None => cache.seats.current()?,
             };
+            gesture.seat = seat;
+            let mut pointers = HashMap::new();
+            let st = cache.seats.status(seat)?;
+            let legacy = st.instance.is_none_or(|i| i.started == 0);
+            anyhow::ensure!(seat == 0 || !legacy,
+                "restart the Wayroom session before using additional seats");
+            if cache.instance != st.instance {
+                cache.instance = st.instance;
+                cache.last_focus = None;
+            }
+            gesture.instance = st.instance;
+            let mut prev_commit_seqs = HashMap::new();
+            for w in st.windows {
+                let point = if legacy {
+                    w.pointer.filter(|_| !w.cursor_exiting)
+                } else {
+                    w.seats.iter().find(|p| p.seat == seat).and_then(|p| p.x.zip(p.y))
+                };
+                if let Some(point) = point {
+                    pointers.insert(w.id, point);
+                }
+                prev_commit_seqs.insert(w.id, w.commit_seq);
+            }
             let mut last_id = default_id;
             let mut executed = 0usize;
             for (idx, step) in steps.iter().enumerate() {
@@ -233,14 +243,14 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                         let timeout=if action=="expect"{0}else{step["timeout_ms"].as_u64().unwrap_or(5000).min(30000)};
                         let end=Instant::now()+Duration::from_millis(timeout);
                         loop{
-                            if condition_met(id,step)? { break; }
+                            if condition_met(&status(gesture.instance)?,id,step)? { break; }
                             if Instant::now()>=end{bail!("actions[{idx}] condition not met in window {id}")}
                             std::thread::sleep(Duration::from_millis(80));
                         }
                     }
                     "click" => {
                         let (lx, ly) = if step.get("ref").is_some(){
-                            let elements=observe(id,&json!({"ref":step["ref"]}))?;
+                            let elements=observe(&status(gesture.instance)?,id,&json!({"ref":step["ref"]}))?;
                             let e=elements.iter().find(|e|Some(e.reference.as_str())==step["ref"].as_str()).context("unknown or stale reference; observe again")?;
                             if !e.enabled {bail!("disabled control")}
                             let [x,y,w,h]=e.rect;
@@ -249,15 +259,12 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                         gesture.point = Some((lx,ly));
                         let button = parse_button(step)?;
                         let count = opt_u32(step, "count")?.unwrap_or(1);
-                        ensure_window_focus_settled(cache, id, lx, ly)?;
-                        send_ipc(&IpcRequest::WindowInput {
-                            id,
-                            event: WindowInputEvent::PointerClick {
-                                x: lx,
-                                y: ly,
-                                button,
-                                count,
-                            },
+                        ensure_window_focus_settled(cache, gesture, lx, ly)?;
+                        gesture.send(WindowInputEvent::PointerClick {
+                            x: lx,
+                            y: ly,
+                            button,
+                            count,
                         })?;
                     }
                     "move" => gesture.motion(step, map_window_coords(cache,id,step)?)?,
@@ -283,18 +290,15 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                             .get("step_delay_ms")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(12);
-                        ensure_window_focus_settled(cache, id, fx, fy)?;
-                        send_ipc(&IpcRequest::WindowInput {
-                            id,
-                            event: WindowInputEvent::PointerDrag {
-                                from_x: fx,
-                                from_y: fy,
-                                to_x: tx,
-                                to_y: ty,
-                                button,
-                                steps: drag_steps,
-                                step_delay_ms,
-                            },
+                        ensure_window_focus_settled(cache, gesture, fx, fy)?;
+                        gesture.send(WindowInputEvent::PointerDrag {
+                            from_x: fx,
+                            from_y: fy,
+                            to_x: tx,
+                            to_y: ty,
+                            button,
+                            steps: drag_steps,
+                            step_delay_ms,
                         })?;
                     }
                     "scroll" => {
@@ -302,10 +306,7 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                         gesture.point = Some((lx,ly));
                         let dx = step.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
                         let dy = step.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        send_ipc(&IpcRequest::WindowInput {
-                            id,
-                            event: WindowInputEvent::PointerScroll { x: lx, y: ly, dx, dy },
-                        })?;
+                        gesture.send(WindowInputEvent::PointerScroll { x: lx, y: ly, dx, dy })?;
                     }
                     "key" => {
                         let key_val = step
@@ -318,10 +319,7 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                         {
                             bail!("key conflicts with held keys");
                         }
-                        send_ipc(&IpcRequest::WindowInput {
-                            id,
-                            event: WindowInputEvent::KeyCombo { keycode, modifiers },
-                        })?;
+                        gesture.send(WindowInputEvent::KeyCombo { keycode, modifiers })?;
                     }
                     "type" => {
                         if !gesture.keys.is_empty() { bail!("release held keys before typing text"); }
@@ -331,14 +329,13 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                             .with_context(|| format!("actions[{idx}] missing 'text'"))?
                             .to_string();
                         let submit = step.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
-                        send_ipc(&IpcRequest::WindowInput {
-                            id,
-                            event: WindowInputEvent::TypeText { text, submit },
-                        })?;
+                        gesture.send(WindowInputEvent::TypeText { text, submit })?;
                     }
                     other => bail!("actions[{idx}] unknown wayroom_act action: '{other}'"),
                 }
-                cache.last_focused_window_id = Some(id);
+                if !matches!(action, "wait_for" | "expect") {
+                    cache.last_focus = Some((seat, id));
+                }
                 executed += 1;
             }
 
@@ -366,16 +363,9 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                         let prev_seq = prev_commit_seqs.get(&cap_id).copied().unwrap_or(0);
                         let deadline = Instant::now() + Duration::from_millis(280);
                         while Instant::now() < deadline {
-                            if let Ok(IpcData::Status(st)) = send_ipc(&IpcRequest::Status) {
-                                if st
-                                    .windows
-                                    .iter()
-                                    .find(|w| w.id == cap_id)
-                                    .is_some_and(|w| w.commit_seq != prev_seq)
-                                {
-                                    std::thread::sleep(Duration::from_millis(55));
-                                    break;
-                                }
+                            if status(gesture.instance)?.windows.iter().any(|w| w.id == cap_id && w.commit_seq != prev_seq) {
+                                std::thread::sleep(Duration::from_millis(55));
+                                break;
                             }
                             std::thread::sleep(Duration::from_millis(15));
                         }
@@ -383,13 +373,9 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                 }
             }
 
-            let (win_state, a11y_addr) = match send_ipc(&IpcRequest::Status) {
-                Ok(IpcData::Status(st)) => {
-                    let w = last_id.and_then(|cap_id| st.windows.into_iter().find(|w| w.id == cap_id));
-                    (w, st.a11y_bus_address)
-                }
-                _ => (None, None),
-            };
+            let st = status(gesture.instance)?;
+            let win_state = last_id.and_then(|id| st.windows.into_iter().find(|w| w.id == id));
+            let a11y_addr = st.a11y_bus_address;
             // Query AT-SPI2 out-of-process from the MCP server (never inside the compositor daemon
             // thread) so GTK4/Wayland popups can never deadlock waiting on the compositor!
             let elements = if include_elements {
@@ -400,7 +386,7 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
             } else {
                 Vec::new()
             };
-            let summary = if let Some(ref w) = win_state {
+            let mut summary = if let Some(ref w) = win_state {
                 let mut obj = json!({
                     "ok": true,
                     "executed": executed,
@@ -416,6 +402,10 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
             } else {
                 json!({ "ok": true, "executed": executed })
             };
+            if cache.seats.automatic { summary["seat"] = json!(seat); }
+            if !gesture.warnings.is_empty() {
+                summary["warnings"] = json!(gesture.warnings);
+            }
             let mut content = vec![text_json(&summary)];
             if want_capture {
                 if let Some(cap_id) = last_id {
@@ -425,24 +415,27 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
                         .map(ToString::to_string)
                         .unwrap_or_else(|| cache.next_tmp_path(&format!("win-{cap_id}")));
                     let max_dim = Some(opt_u32(&args, "max_dim")?.unwrap_or(1280));
-                    match send_ipc(&IpcRequest::CaptureWindow {
+                    match send_ipc_with_autostart(&IpcRequest::CaptureWindow {
+                        instance: gesture.instance,
                         id: cap_id,
                         path,
                         max_dim,
-                    }) {
+                    }, false) {
                         Ok(IpcData::Capture(cap)) => {
+                            anyhow::ensure!(cap.instance == gesture.instance, "session restarted during capture");
                             cache.last_window_captures.insert(cap_id, cap.clone());
                             content.extend(capture_to_mcp_content(&cap)?);
                         }
                         Ok(_) => {}
                         Err(err) => {
+                            status(gesture.instance)?;
                             content.push(text_json(&json!({ "capture_error": format!("{err:#}") })));
                         }
                     }
                 }
             }
             Ok(content)
-        }
+        }),
         "wayroom_resize" => {
             let id = req_u64(&args, "id")?;
             let width = req_u32(&args, "width")?;
@@ -457,8 +450,8 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
             let id = req_u64(&args, "id")?;
             send_ipc(&IpcRequest::WindowClose { id })?;
             cache.last_window_captures.remove(&id);
-            if cache.last_focused_window_id == Some(id) {
-                cache.last_focused_window_id = None;
+            if cache.last_focus.is_some_and(|(_, window)| window == id) {
+                cache.last_focus = None;
             }
             Ok(vec![text_json(&json!({ "ok": true }))])
         }
@@ -505,6 +498,7 @@ pub(super) fn mcp_tool_definitions() -> Value {
 
     json!([
         management::session_schema(),
+        seats::schema(),
         management::record_schema(),
         {"name":"wayroom_observe","description":"Read AT-SPI controls. Combine exact name, role, enabled and case-sensitive text substring filters. Pass ref to click.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"text":{"type":"string","minLength":1},"role":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id"]}},
         {
@@ -562,6 +556,7 @@ pub(super) fn mcp_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "seat": {"type":"integer","minimum":0,"maximum":31,"description":"Override the connection seat for this batch."},
                     "id": { "type": "integer", "description": "Default target window ID for actions that omit 'id'." },
                     "actions": {
                         "type": "array",
@@ -674,6 +669,7 @@ mod tests {
         cache.last_window_captures.insert(
             1,
             CaptureResult {
+                instance: None,
                 path: "/tmp/test.png".into(),
                 width: 620,
                 height: 420,
@@ -696,8 +692,7 @@ mod tests {
     }
 }
 
-fn observe(id:u64, selector:&Value)->Result<Vec<crate::protocol::AccessibleElement>>{
-    let IpcData::Status(st)=send_ipc(&IpcRequest::Status)? else{bail!("missing status")};
+fn observe(st:&DaemonStatus, id:u64, selector:&Value)->Result<Vec<crate::protocol::AccessibleElement>>{
     let w=st.windows.iter().find(|w|w.id==id).context("unknown window")?;
     Ok(crate::compositor::a11y::query_elements_for_pid(st.a11y_bus_address.as_deref().context("no AT-SPI bus")?,w.pid.context("missing pid")?,&w.title,id,150,|e|matches_element(e,selector)))
 }
@@ -709,13 +704,12 @@ fn matches_element(e:&crate::protocol::AccessibleElement,s:&Value)->bool{
     && s.get("text").is_none_or(|v|v.as_str().is_some_and(|t|!t.is_empty()&&e.name.contains(t)))
 }
 
-fn condition_met(id:u64,s:&Value)->Result<bool>{
+fn condition_met(st:&DaemonStatus,id:u64,s:&Value)->Result<bool>{
     if let Some(count)=s.get("popup_count"){
-        let IpcData::Status(st)=send_ipc(&IpcRequest::Status)? else{bail!("missing status")};
         let w=st.windows.iter().find(|w|w.id==id).context("unknown window")?;
         if count.as_u64()!=Some(w.popup_count as u64){return Ok(false)}
         if !["ref","name","text","role","enabled"].iter().any(|k|s.get(k).is_some()){return Ok(true)}
     }
     if !["ref","name","text","role","enabled"].iter().any(|k|s.get(k).is_some()){bail!("missing condition")}
-    Ok(!observe(id,s)?.is_empty())
+    Ok(!observe(st,id,s)?.is_empty())
 }

@@ -355,15 +355,8 @@ impl WayroomState {
         if win.attached {
             self.closed_attached_windows.push(win.id);
         }
-        if let Some(kbd) = self.seat.get_keyboard() {
-            if kbd.current_focus().as_ref() == Some(win.wl_surface()) {
-                let next = self
-                    .x11_parent(x)
-                    .or_else(|| self.windows.last())
-                    .map(|w| w.wl_surface().clone());
-                kbd.set_focus(self, next, SERIAL_COUNTER.next_serial());
-            }
-        }
+        let next = self.x11_parent(x).or_else(|| self.windows.last()).map(|w| w.wl_surface().clone());
+        self.refocus_closed(win.wl_surface(), next);
     }
 
     pub fn export_clipboard(&mut self, mime: String, fd: OwnedFd) {

@@ -31,8 +31,22 @@ pub enum Session {
     },
     List,
 }
+#[derive(Debug, Clone, clap::Subcommand, serde::Serialize, serde::Deserialize)]
+pub enum SeatCommand {
+    /// Set a display name for recordings. An empty name clears it.
+    Name { id: usize, name: String },
+    Create,
+    List,
+    Remove { id: usize },
+}
+
 #[derive(clap::Subcommand)]
 pub enum Control {
+    /// Manage virtual keyboards and pointers in this session.
+    Seat {
+        #[command(subcommand)]
+        command: SeatCommand,
+    },
     Observe {
         id:u64,
         #[arg(long)] name:Option<String>,
@@ -97,13 +111,14 @@ pub enum Control {
     /// Record a window or follow the focused window in this session.
     Record(crate::record::Options),
 }
-fn capture(id: u64, path: PathBuf) -> Result<()> {
+fn capture(id: u64, path: PathBuf, instance: Option<crate::protocol::DaemonInstance>) -> Result<()> {
     let path = std::path::absolute(path)?;
-    let data = mcp::send_ipc(&crate::IpcRequest::CaptureWindow {
+    let data = mcp::send_ipc_with_autostart(&crate::IpcRequest::CaptureWindow {
+        instance,
         id,
         path: path.to_string_lossy().into_owned(),
         max_dim: None,
-    })?;
+    }, instance.is_none())?;
     println!("{}", serde_json::to_string(&data)?);
     Ok(())
 }
@@ -112,6 +127,13 @@ impl Control {
         use Control::*;
         let (id, actions, out) = match self {
             Record(o) => return o.run(),
+            Seat { command } => {
+                let crate::IpcData::Seats(ids) = mcp::send_ipc(&crate::IpcRequest::Seats(command))? else {
+                    bail!("unexpected seat response")
+                };
+                println!("{}", json!(ids));
+                return Ok(());
+            }
             Session { command } => {
                 return match command {
                     self::Session::Create { name } => {
@@ -130,7 +152,7 @@ impl Control {
                     }
                 }
             }
-            Capture { id, output } => return capture(id, output),
+            Capture { id, output } => return capture(id, output, None),
             Close { id } => return mcp::cli_call("wayroom_close", json!({"id":id})),
             Resize { id, width, height } => {
                 return mcp::cli_call(
@@ -174,12 +196,12 @@ impl Control {
                 (id, a, capture)
             }
         };
-        mcp::cli_call(
+        let instance = mcp::cli_call_with_instance(
             "wayroom_act",
             json!({"id":id,"actions":actions,"capture":false,"include_elements":false}),
         )?;
         if let Some(path) = out {
-            capture(id, path)?
+            capture(id, path, instance)?
         }
         Ok(())
     }

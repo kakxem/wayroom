@@ -390,6 +390,7 @@ mod fixture {
     pub fn capture(path: &std::path::Path, image: &Pixmap) -> crate::protocol::CaptureResult {
         let (width, height) = (image.width(), image.height());
         crate::protocol::CaptureResult {
+            instance: None,
             width, height, scale: 1., origin_x: -8., origin_y: -9.,
             logical_width: width.into(), logical_height: height.into(),
             path: path.to_string_lossy().into_owned(),

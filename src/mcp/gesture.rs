@@ -4,13 +4,27 @@ use crate::protocol::KeyState::{Pressed, Released};
 // A batch owns its presses. Never leave one behind after a failed step.
 #[derive(Default)]
 pub(super) struct Gesture {
+    pub instance: Option<DaemonInstance>,
     pub id: u64,
+    pub seat: usize,
     pub point: Option<(f64, f64)>,
     pub button: Option<PointerButton>,
     pub keys: Vec<u32>,
+    pub warnings: Vec<String>,
 }
 
 impl Gesture {
+    // An error in a later step must not hide a warning about input already sent.
+    pub fn run<T>(batch: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let mut gesture = Self::default();
+        let result = batch(&mut gesture);
+        if gesture.warnings.is_empty() {
+            result
+        } else {
+            result.with_context(|| gesture.warnings.join(" "))
+        }
+    }
+
     pub fn target(&mut self, id: u64) -> Result<()> {
         if self.id != id {
             if self.button.is_some() || !self.keys.is_empty() {
@@ -22,8 +36,14 @@ impl Gesture {
         Ok(())
     }
 
-    fn send(&self, event: WindowInputEvent) -> Result<()> {
-        send_ipc_with_autostart(&IpcRequest::WindowInput { id: self.id, event }, false)?;
+    pub fn send(&mut self, event: WindowInputEvent) -> Result<()> {
+        let id = self.id;
+        let req = IpcRequest::WindowInput { instance: self.instance, seat: self.seat, id, event };
+        if let IpcData::SharedWindow { seats } = send_ipc_with_autostart(&req, false)? {
+            self.warnings.push(format!(
+                "Window {id} is shared with seats {seats:?}. Input may interfere with their actions."
+            ));
+        }
         Ok(())
     }
 
@@ -112,7 +132,7 @@ impl Drop for Gesture {
         if let Some(b) = self.button {
             let _ = self.mouse(b, false, None);
         }
-        for &keycode in self.keys.iter().rev() {
+        while let Some(keycode) = self.keys.pop() {
             let _ = self.send(WindowInputEvent::Key {
                 keycode,
                 state: Released,

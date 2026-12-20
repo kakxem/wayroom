@@ -67,9 +67,11 @@ fn current_name() -> Option<String> {
 }
 
 fn switch(cache: &mut McpSessionCache, path: Option<PathBuf>) {
+    let previous = socket();
     SELECTED.with(|s| s.replace(path));
+    if socket() != previous { cache.seats.clear(); }
     cache.last_window_captures.clear();
-    cache.last_focused_window_id = None;
+    cache.last_focus = None;
 }
 
 pub(super) fn session(cache: &mut McpSessionCache, args: &Value) -> Result<Vec<Value>> {

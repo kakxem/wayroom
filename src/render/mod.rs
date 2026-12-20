@@ -130,9 +130,7 @@ pub struct GpuContext {
 
 #[derive(Default)]
 struct OverlayBuffers {
-    ai_cursor_parked: Option<MemoryRenderBuffer>,
-    ai_cursor_idle: Option<MemoryRenderBuffer>,
-    ai_cursor_click: Option<MemoryRenderBuffer>,
+    cursors: std::collections::HashMap<(Option<u64>, bool, bool), MemoryRenderBuffer>,
     attach_pill_idle: Option<MemoryRenderBuffer>,
     attach_pill_active: Option<MemoryRenderBuffer>,
     attach_pill_hover: Option<MemoryRenderBuffer>,
@@ -154,7 +152,7 @@ pub(crate) struct HostScene {
     pub layers: Vec<(Window, Point<i32, smithay::utils::Logical>)>,
     pub scale: f64,
     pub id: u64,
-    pub cursor: Option<AiCursorOverlay>,
+    pub cursors: Vec<(Option<u64>, AiCursorOverlay)>,
     pub view: HostView,
 }
 
@@ -524,7 +522,7 @@ impl GpuContext {
         scale: Scale<f64>,
     ) -> Vec<HostRenderElement<GlesRenderer>> {
         let HostView { pill_pos, detach_hover_t, ui_scale, .. } = scene.view;
-        let (window, id, ai_cursor) = (&scene.window, scene.id, scene.cursor);
+        let (window, id) = (&scene.window, scene.id);
         let mut buffers = window.user_data().get_or_insert(WindowOverlays::default).borrow_mut();
         buffers.ensure_pill_buffers(id, ui_scale);
         let mut out: Vec<HostRenderElement<GlesRenderer>> = Vec::new();
@@ -539,21 +537,18 @@ impl GpuContext {
             }
         };
 
-        // 1. Topmost: persistent floating AI cursor (glowing when active/clicking, muted when parked).
-        if let Some(cur) = ai_cursor {
+        // A window can host several pointers. The legacy cursor keeps its window accent.
+        for &(seat, cur) in &scene.cursors {
             if cur.alpha > 0.02 {
-                let buf = if cur.clicking {
-                    buffers.ai_cursor_click.as_ref()
-                } else if cur.active {
-                    buffers.ai_cursor_idle.as_ref()
-                } else {
-                    buffers.ai_cursor_parked.as_ref()
-                };
+                let key = (seat, cur.active, cur.clicking);
+                let buf = buffers.cursors.entry(key).or_insert_with(|| {
+                    build_ai_cursor_buffer(id, seat, cur.active, cur.clicking)
+                });
                 // Hotspot is at (10, 10) logical inside the 36x36 (72x72@2x) SDF cursor bitmap.
                 let offset = 10. * f64::from(cur.size) / 36.;
                 let tip_phys =
                     Point::from((cur.x - offset, cur.y - offset)).to_physical_precise_round(scale);
-                overlay(buf, tip_phys, cur.alpha.clamp(0., 1.), Some((cur.size, cur.size).into()), Kind::Cursor);
+                overlay(Some(buf), tip_phys, cur.alpha.clamp(0., 1.), Some((cur.size, cur.size).into()), Kind::Cursor);
             }
         }
 
@@ -574,7 +569,7 @@ impl GpuContext {
         // 3. Draggable minimalist floating compositor pill with soft glow + Detach button.
         let pill_buf = if hover_t > 0.25 {
             buffers.attach_pill_hover.as_ref()
-        } else if ai_cursor.is_some_and(|c| c.active) {
+        } else if scene.cursors.iter().any(|(_, c)| c.active) {
             buffers.attach_pill_active.as_ref()
         } else {
             buffers.attach_pill_idle.as_ref()
@@ -727,11 +722,6 @@ pub fn clear_window_overlays(window: &Window) {
 impl OverlayBuffers {
     fn ensure_pill_buffers(&mut self, id: u64, ui_scale: f64) {
         let s = ui_scale.clamp(1.0, 1.75);
-        if self.ai_cursor_idle.is_none() {
-            self.ai_cursor_parked = Some(build_ai_cursor_buffer(id, false, false));
-            self.ai_cursor_idle = Some(build_ai_cursor_buffer(id, true, false));
-            self.ai_cursor_click = Some(build_ai_cursor_buffer(id, true, true));
-        }
         if self.attach_pill_idle.is_none() || self.attach_pill_scale != s {
             self.attach_pill_idle = Some(build_attach_pill_buffer(id, false, false, s));
             self.attach_pill_active = Some(build_attach_pill_buffer(id, true, false, s));

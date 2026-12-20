@@ -1,6 +1,7 @@
 mod gesture;
 mod tools;
 mod management;
+mod seats;
 
 use tools::{call_mcp_tool, mcp_tool_definitions};
 
@@ -17,14 +18,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::protocol::{
-    default_ipc_socket_path, resolve_keycode, AttachCloseAction, CaptureResult, IpcData,
+    default_ipc_socket_path, resolve_keycode, AttachCloseAction, CaptureResult, DaemonInstance, IpcData,
     IpcRequest, IpcResponse, Modifiers, PointerButton, WindowInputEvent,
 };
 
 #[derive(Default)]
 struct McpSessionCache {
+    seats: seats::Seats,
+    instance: Option<DaemonInstance>,
     last_window_captures: HashMap<u64, CaptureResult>,
-    last_focused_window_id: Option<u64>,
+    last_focus: Option<(usize, u64)>,
     next_capture_seq: u64,
     management: management::Management,
 }
@@ -43,6 +46,13 @@ impl McpSessionCache {
     }
 }
 
+pub(crate) fn seat_id() -> Result<usize> {
+    match std::env::var("WAYROOM_SEAT") {
+        Ok(value) => value.parse().context("WAYROOM_SEAT must be a seat number"),
+        Err(_) => Ok(0),
+    }
+}
+
 pub fn send_ipc(req: &IpcRequest) -> Result<IpcData> {
     send_ipc_with_autostart(req, true)
 }
@@ -52,9 +62,25 @@ pub fn send_ipc_with_autostart(req: &IpcRequest, auto_start: bool) -> Result<Ipc
 }
 
 pub(crate) fn ipc_at(sock: &std::path::Path, req: &IpcRequest, auto_start: bool) -> Result<IpcData> {
+    request(sock, req, auto_start, None).map(|(data, _)| data)
+}
+
+pub(crate) fn disconnected(stream: &UnixStream) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    // Poll only for hangup/errors. Clients may close their write half while
+    // waiting for a delayed reply, which also makes the socket readable.
+    let mut fds = [PollFd::new(stream, PollFlags::empty())];
+    matches!(poll(&mut fds, Some(&Timespec::default())), Ok(1))
+}
+
+fn peer(stream: &UnixStream) -> Result<rustix::process::Pid> {
+    Ok(rustix::net::sockopt::socket_peercred(stream)?.pid)
+}
+
+fn request(sock: &std::path::Path, req: &IpcRequest, auto_start: bool, lease: Option<&UnixStream>) -> Result<(IpcData, UnixStream)> {
     let stream = match UnixStream::connect(sock) {
         Ok(s) => s,
-        Err(_) if auto_start => {
+        Err(_) if auto_start && lease.is_none() => {
             spawn_detached_daemon(sock)?;
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -84,6 +110,16 @@ pub(crate) fn ipc_at(sock: &std::path::Path, req: &IpcRequest, auto_start: bool)
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
+    // A restart can reuse a seat ID even before the batch reads its first status.
+    if let Some(lease) = lease {
+        anyhow::ensure!(!disconnected(lease) && peer(lease)? == peer(&stream)?, "session restarted after seat acquisition");
+    }
+    if let IpcRequest::WindowInput { instance: Some(id), .. }
+        | IpcRequest::CaptureWindow { instance: Some(id), .. } = req
+    {
+        anyhow::ensure!(id.peer == Some(peer(&stream)?),
+            "session restarted during input");
+    }
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
     let mut writer = stream.try_clone()?;
@@ -100,7 +136,15 @@ pub(crate) fn ipc_at(sock: &std::path::Path, req: &IpcRequest, auto_start: bool)
     let resp: IpcResponse = serde_json::from_str(resp_line.trim())
         .with_context(|| format!("invalid IPC JSON response: {}", resp_line.trim()))?;
     match resp {
-        IpcResponse::Ok { ok: _, result } => Ok(result),
+        IpcResponse::Ok { mut result, .. } => {
+            let instance = match &mut result {
+                IpcData::Status(st) => &mut st.instance,
+                IpcData::Capture(cap) => &mut cap.instance,
+                _ => return Ok((result, writer)),
+            };
+            instance.get_or_insert_default().peer = Some(peer(&writer)?);
+            Ok((result, writer))
+        }
         IpcResponse::Err { ok: _, error } => bail!("{error}"),
     }
 }
@@ -165,6 +209,7 @@ pub fn run_mcp() -> Result<()> {
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
     let mut cache = McpSessionCache::default();
+    cache.seats.automatic = std::env::var_os("WAYROOM_SEAT").is_none();
 
     let mut line = String::new();
     loop {
@@ -245,7 +290,7 @@ fn dispatch_mcp_method(cache: &mut McpSessionCache, method: &str, params: Value)
                     "name": "wayroom",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Wayroom runs Linux apps in the background. Check window IDs with wayroom_status. Keep windows detached unless asked to show them. Default to wayroom_capture for unfamiliar screens, visual checks, and one-off clicks. Use a filtered wayroom_observe for a known named control, especially for repeated tasks or changing layouts. Click a ref only for one unambiguous enabled match. On missing, ambiguous, stale or failed results, take a fresh screenshot immediately. Check the effect before retrying an action. If accessibility fails in this view, continue visually. wayroom_act returns a PNG by default. Use image_px for screenshot coordinates, capture=false to skip the PNG, and include_elements=true to request accessibility data. Use wayroom_session to manage named sessions and wayroom_record to start, check or stop an MP4 in the selected session. Sessions share user files."
+                "instructions": "Wayroom runs Linux apps in the background. Check window IDs with wayroom_status. Keep windows detached unless asked to show them. Default to wayroom_capture for unfamiliar screens, visual checks, and one-off clicks. Use a filtered wayroom_observe for a known named control, especially for repeated tasks or changing layouts. Click a ref only for one unambiguous enabled match. On missing, ambiguous, stale or failed results, take a fresh screenshot immediately. Check the effect before retrying an action. If accessibility fails in this view, continue visually. wayroom_act returns a PNG by default. Use image_px for screenshot coordinates, capture=false to skip the PNG, and include_elements=true to request accessibility data. Use wayroom_seat to name your automatic seat or create additional seats for a shared connection. Use wayroom_session to manage named sessions and wayroom_record to start, check or stop an MP4 in the selected session. Sessions share user files."
             }))
         }
         "ping" => Ok(json!({})),
@@ -277,15 +322,12 @@ fn dispatch_mcp_method(cache: &mut McpSessionCache, method: &str, params: Value)
 /// wl_keyboard.enter & wl_pointer.enter before a right-click or drag lands.
 fn ensure_window_focus_settled(
     cache: &McpSessionCache,
-    id: u64,
+    gesture: &mut gesture::Gesture,
     lx: f64,
     ly: f64,
 ) -> Result<()> {
-    if cache.last_focused_window_id != Some(id) {
-        send_ipc(&IpcRequest::WindowInput {
-            id,
-            event: WindowInputEvent::PointerMotion { x: lx, y: ly },
-        })?;
+    if cache.last_focus != Some((gesture.seat, gesture.id)) {
+        gesture.send(WindowInputEvent::PointerMotion { x: lx, y: ly })?;
         std::thread::sleep(Duration::from_millis(60));
     }
     Ok(())
@@ -305,7 +347,7 @@ fn maybe_capture_after(
     }
     let path = cache.next_tmp_path(&format!("win-{id}"));
     let max_dim = Some(opt_u32(args, "max_dim")?.unwrap_or(1280));
-    let IpcData::Capture(cap) = send_ipc(&IpcRequest::CaptureWindow { id, path, max_dim })? else {
+    let IpcData::Capture(cap) = send_ipc(&IpcRequest::CaptureWindow { id, path, max_dim, instance: None })? else {
         bail!("unexpected IPC response for auto CaptureWindow");
     };
     cache.last_window_captures.insert(id, cap.clone());
@@ -393,6 +435,7 @@ fn map_window_coords_xy(
         bail!("unknown coord_space: {space}");
     }
     if let Some(cap) = cache.last_window_captures.get(&id) {
+        anyhow::ensure!(cap.instance == cache.instance, "session restarted. Capture window {id} again before using image_px");
         if cap.width > 0 && cap.height > 0 {
             let sx = cap.logical_width / f64::from(cap.width);
             let sy = cap.logical_height / f64::from(cap.height);
@@ -404,10 +447,15 @@ fn map_window_coords_xy(
 
 
 pub fn cli_call(name: &str, args: Value) -> Result<()> {
-    for block in call_mcp_tool(&mut McpSessionCache::default(), name, args)? {
+    cli_call_with_instance(name, args).map(drop)
+}
+
+pub fn cli_call_with_instance(name: &str, args: Value) -> Result<Option<DaemonInstance>> {
+    let mut cache = McpSessionCache::default();
+    for block in call_mcp_tool(&mut cache, name, args)? {
         if let Some(text) = block["text"].as_str() {
             println!("{text}");
         }
     }
-    Ok(())
+    Ok(cache.instance)
 }

@@ -486,7 +486,7 @@ impl KeyboardHandler for AppData {
             host.latest_serial = serial;
             if let Some(id) = host.window_id_for_wl_surface(surface) {
                 host.focused_attached_id = Some(id);
-                let _ = self.compositor.focus_window_on_seat(id);
+                let _ = self.compositor.focus_window_on_seat(0, id);
                 let _ = self.display.flush_clients();
             }
         }

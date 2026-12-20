@@ -333,12 +333,8 @@ impl XdgShellHandler for WayroomState {
                 self.closed_attached_windows.push(win.id);
             }
         }
-        if let Some(next_surface) = self.windows.last().map(|w| w.wl_surface().clone()) {
-            let serial = SERIAL_COUNTER.next_serial();
-            if let Some(kbd) = self.seat.get_keyboard() {
-                kbd.set_focus(self, Some(next_surface), serial);
-            }
-        }
+        let next = self.windows.last().map(|w| w.wl_surface().clone());
+        self.refocus_closed(&target, next);
         if !self.windows.iter().any(|w| w.attached) {
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.release_overlay_buffers();
@@ -356,13 +352,9 @@ impl XdgShellHandler for WayroomState {
         self.popups.cleanup();
         // Qt can set the clipboard immediately after destroying its menu. Restore
         // focus before processing that request, rather than waiting for more input.
-        if let (Some(root), Some(parent), Some(keyboard)) = (root, parent, self.seat.get_keyboard())
-        {
-            if keyboard.current_focus().as_ref() == Some(&popup_surface)
-                && parent.is_alive()
-                && self.windows.iter().any(|win| win.wl_surface() == &root)
-            {
-                keyboard.set_focus(self, Some(parent), SERIAL_COUNTER.next_serial());
+        if let (Some(root), Some(parent)) = (root, parent) {
+            if parent.is_alive() && self.windows.iter().any(|win| win.wl_surface() == &root) {
+                self.refocus_closed(&popup_surface, Some(parent));
             }
         }
         let kind = PopupKind::Xdg(surface);
@@ -421,17 +413,30 @@ impl XdgActivationHandler for WayroomState {
         &mut self.xdg_activation_state
     }
 
+    fn token_created(&mut self, _: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        let Some((serial, resource)) = data.serial else { return !self.multiseat() };
+        let Some(seat) = Seat::<Self>::from_resource(&resource) else { return false };
+        self.seats.iter().filter(|s| s.device == seat).flat_map(|s| &s.presses)
+            .any(|(press, client, at)| {
+                serial == *press && data.client_id.as_ref() == Some(client) && at.elapsed().as_secs() < 5
+            })
+    }
+
     fn request_activation(
         &mut self,
         token: XdgActivationToken,
-        _token_data: XdgActivationTokenData,
+        token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
-        if let Some(win) = self.windows.iter().find(|w| w.wl_surface() == &surface) {
-            let s = win.wl_surface().clone();
-            let serial = SERIAL_COUNTER.next_serial();
-            if let Some(kbd) = self.seat.get_keyboard() {
-                kbd.set_focus(self, Some(s), serial);
+        let seat = match token_data.serial {
+            Some((_, resource)) => Seat::<Self>::from_resource(&resource),
+            None if !self.multiseat() => Some(self.seat.clone()),
+            None => None,
+        };
+        if token_data.timestamp.elapsed().as_secs() < 5
+            && self.windows.iter().any(|w| w.wl_surface() == &surface) {
+            if let Some(kbd) = seat.and_then(|s| s.get_keyboard()) {
+                kbd.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
             }
         }
         self.xdg_activation_state.remove_token(&token);
@@ -604,9 +609,11 @@ impl WayroomState {
             commit_seq: 0,
             render_cache: None,
             ai_cursor_from: None,
-            held: Default::default(),
+            held: self.seats.iter().map(|_| HeldInputs::default()).collect(),
             cursor_entered: None,
             cursor_exited: None,
+            cursor_seat: 0,
+            action_seat: 0,
             ai_cursor_pos: None,
             ai_cursor_moved_at: None,
             ai_cursor_last_active: None,
@@ -617,7 +624,9 @@ impl WayroomState {
 
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(kbd) = self.seat.get_keyboard() {
-            kbd.set_focus(self, Some(wl_surface), serial);
+            if !self.multiseat() || kbd.current_focus().is_none() {
+                kbd.set_focus(self, Some(wl_surface), serial);
+            }
         }
     }
 }

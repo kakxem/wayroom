@@ -34,6 +34,7 @@ impl SourceCache {
 
     pub fn write(&mut self, id: u64, path: String, frame: RenderedCapture) -> Result<IpcData> {
         let cap = CaptureResult {
+            instance: None,
             path,
             width: frame.width,
             height: frame.height,

@@ -7,7 +7,8 @@ use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::utils::Transform;
 
 pub(super) const DETACH_MARGIN: f64 = 17.0;
-const DIVIDER_MARGIN: f64 = DETACH_MARGIN + 10.0;
+const DETACH_AREA: f64 = DETACH_MARGIN + 10.;
+const WINDOW_BADGE: [u8; 3] = [21, 37, 51];
 
 fn pill_width(id: u64) -> f64 {
     68.0 + 7.0 * f64::from(id.max(1).ilog10())
@@ -20,7 +21,7 @@ pub fn attach_pill_logical_size(id: u64, ui_scale: f64) -> (f64, f64) {
 
 pub fn detach_start(id: u64, ui_scale: f64) -> f64 {
     let width = attach_pill_logical_size(id, ui_scale).0;
-    width - DIVIDER_MARGIN * width / pill_width(id)
+    width - DETACH_AREA * width / pill_width(id)
 }
 
 /// Signed distance to a closed 2D polygon (negative inside, positive outside).
@@ -190,38 +191,12 @@ pub(crate) fn cursor_rgba(id: u64, seat: Option<u64>, active: bool, clicking: bo
     data
 }
 
-pub(super) fn build_ai_cursor_buffer(
-    id: u64, seat: Option<u64>, active: bool, clicking: bool,
-) -> MemoryRenderBuffer {
-    let data = cursor_rgba(id, seat, active, clicking);
-    MemoryRenderBuffer::from_slice(
-        &data,
-        Fourcc::Abgr8888,
-        (72, 72),
-        2,
-        Transform::Normal,
-        None,
-    )
-}
-
 fn sd_rounded_box(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = px.abs() - hx + r;
     let qy = py.abs() - hy + r;
     let ox = qx.max(0.0);
     let oy = qy.max(0.0);
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
-}
-
-fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let pax = px - ax;
-    let pay = py - ay;
-    let bax = bx - ax;
-    let bay = by - ay;
-    let denom = (bax * bax + bay * bay).max(1e-6);
-    let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
-    let dx = pax - bax * h;
-    let dy = pay - bay * h;
-    (dx * dx + dy * dy).sqrt()
 }
 
 // Keep the font file and rasterize only glyphs that appear on screen.
@@ -399,7 +374,6 @@ fn blit_svg_icon_rgba(
 
 #[derive(Clone, Copy)]
 enum Pill {
-    Attached { hovered: bool },
     Window,
     Action,
 }
@@ -483,7 +457,7 @@ fn pill_pixel(px: f32, py: f32, s: f32, half_w: f32, kind: Pill, style: PillStyl
             layers.over(rim_r, rim_g, rim_b, rim_t * rim_a);
         }
 
-        if !matches!(kind, Pill::Action) {
+        if matches!(kind, Pill::Window) {
             let dot_d = (((px + half_w - 9.5).powi(2) + py.powi(2)).sqrt()) * s;
             let dot_glow =
                 (-((dot_d / (3.4 * s)).powi(2))).exp() * if active { 0.55 } else { 0.28 };
@@ -492,77 +466,49 @@ fn pill_pixel(px: f32, py: f32, s: f32, half_w: f32, kind: Pill, style: PillStyl
             let dot_cov = 1.0 - smoothstep(1.9 * s, 2.45 * s, dot_d);
             layers.over(dr, dg, db, dot_cov);
         }
-        if matches!(kind, Pill::Attached { .. }) {
-            let div_d = (sd_segment(px - half_w + DIVIDER_MARGIN as f32 - 7., py, 0., -4.6, 0., 4.6) - 0.32) * s;
-            let div_cov = 1.0 - smoothstep(-0.2, 0.35, div_d);
-            layers.over(255.0, 255.0, 255.0, div_cov * 0.24);
-        }
-        if matches!(kind, Pill::Attached { hovered: true }) {
-            let bx = px - half_w + DETACH_MARGIN as f32 - 7.;
-            let by = py;
-            let btn_r = 7.2f32;
-            let btn_d = ((bx * bx + by * by).sqrt() - btn_r) * s;
-            let btn_cov = 1.0 - smoothstep(-0.35, 0.35, btn_d);
-            if btn_cov > 1e-4 {
-                layers.over(255.0, 255.0, 255.0, btn_cov * 0.16);
-                let btn_rim = smoothstep(-0.75 * s, -0.15, btn_d) * btn_cov;
-                layers.over(255.0, 255.0, 255.0, btn_rim * 0.18);
-            }
-        }
     }
 
     layers.pixel()
 }
 
-fn build_attach_pill_rgba(id: u64, active: bool, detach_hovered: bool, ui_scale: f64) -> (Vec<u8>, i32, i32) {
+fn build_attach_pill_rgba(id: u64, detach_hovered: bool, ui_scale: f64) -> (Vec<u8>, i32, i32) {
     let (log_w, log_h) = attach_pill_logical_size(id, ui_scale);
     let w = (log_w as usize) * 2;
     let h = (log_h as usize) * 2;
-    let s = (log_w / pill_width(id)) as f32;
-    let style = PillStyle { bright: active, ..window_palette(id) };
-    let half_w = (pill_width(id) * 0.5 - 7.) as f32;
-    let cx = (log_w as f32) * 0.5;
-    let cy = (log_h as f32) * 0.5;
+    let width = pill_width(id) as f32;
+    let s = w as f32 / width;
+    let mid = h as f32 * 0.5;
+    // Keep the number centered in the draggable area as the ID gains digits.
+    let number_x = (6. + width - DETACH_AREA as f32) * 0.5;
+    let button_x = width - DETACH_MARGIN as f32;
+    let [r, g, b] = window_palette(id).accent.map(f32::from);
+    let [nr, ng, nb] = WINDOW_BADGE.map(f32::from);
     let mut data = vec![0u8; w * h * 4];
-    for (i, pixel) in data.chunks_exact_mut(4).enumerate() {
-        let px = ((i % w) as f32 * 0.5 + 0.25 - cx) / s;
-        let py = ((i / w) as f32 * 0.5 + 0.25 - cy) / s;
-        pixel.copy_from_slice(&pill_pixel(
-            px,
-            py,
-            s,
-            half_w,
-            Pill::Attached {
-                hovered: detach_hovered,
-            },
-            style,
-        ));
+    for (i, pixel) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = ((i % w) as f32 + 0.5) / s;
+        let y = ((i / w) as f32 + 0.5 - mid) / s;
+        let coverage = |cx, hw, hh, radius| 0.5 - sd_rounded_box(x - cx, y, hw, hh, radius) * s;
+        let mut layers = Layers::default();
+        layers.over(r, g, b, coverage(width / 2., width / 2. - 6., 11., 6.));
+        layers.over(nr, ng, nb, coverage(number_x, number_x - 10., 8., 3.));
+        if detach_hovered {
+            layers.over(255., 255., 255., 0.45 * coverage(button_x, 8., 8., 3.).clamp(0., 1.));
+        }
+        *pixel = layers.pixel();
     }
     draw_smooth_text_rgba(
-        &mut data, w, h, &format!("#{id}"), 20. * s,
-        23. * s + detach_start(id, ui_scale) as f32, cy * 2. + 7. * s,
-        (240., 245., 255., 1.),
+        &mut data, w, h, &id.to_string(), 11.5 * s,
+        number_x * s, mid + 4. * s, (250., 250., 255., 1.),
     );
-    let detach_px = (11.5 * s * 2.0).round() as u32;
-    let detach_cx = (log_w as f32 - DETACH_MARGIN as f32 * s) * 2.0;
-    let detach_cy = cy * 2.0;
-    let detach_op = if detach_hovered { 1.0 } else { 0.78 };
     blit_svg_icon_rgba(
-        &mut data,
-        w,
-        h,
-        ICON_DETACH_SVG,
-        detach_px,
-        detach_cx,
-        detach_cy,
-        detach_op,
+        &mut data, w, h, ICON_DETACH_SVG, (13. * s).round() as u32, button_x * s, mid, 1.,
     );
 
     (data, w as i32, h as i32)
 }
 
-pub(super) fn build_attach_pill_buffer(id: u64, active: bool, detach_hovered: bool, ui_scale: f64) -> MemoryRenderBuffer {
-    let (data, w, h) = build_attach_pill_rgba(id, active, detach_hovered, ui_scale);
+pub(super) fn build_attach_pill_buffer(id: u64, detach_hovered: bool, ui_scale: f64) -> MemoryRenderBuffer {
+    let (data, w, h) = build_attach_pill_rgba(id, detach_hovered, ui_scale);
     MemoryRenderBuffer::from_slice(
         &data,
         Fourcc::Abgr8888,
@@ -747,16 +693,22 @@ mod tests {
     }
 
     #[test]
-    fn attach_pill_bitmap_scales_adaptively_and_glows() {
-        let (idle, w1, h1) = build_attach_pill_rgba(1, false, false, 1.0);
-        let (active, _, _) = build_attach_pill_rgba(1, true, false, 1.0);
-        let (_scaled_4k, w4k, h4k) = build_attach_pill_rgba(1, false, false, 1.65);
-        let (second, _, _) = build_attach_pill_rgba(2, false, false, 1.);
-        assert_ne!(idle, second);
-        assert!(attach_pill_logical_size(10, 1.).0 > attach_pill_logical_size(9, 1.).0);
-        assert!(w4k > w1 && h4k > h1, "4K pill should be larger than 1080p pill");
-        assert!(alpha_sum(&idle) > 150_000);
-        assert!(alpha_sum(&active) > alpha_sum(&idle));
+    fn attach_pill_matches_window_and_only_highlights_detach_on_hover() {
+        for (id, scale) in [(1, 1.), (2, 1.75), (123, 1.35)] {
+            let (idle, w, h) = build_attach_pill_rgba(id, false, scale);
+            let (hover, _, _) = build_attach_pill_rgba(id, true, scale);
+            assert_eq!(attach_pill_logical_size(id, scale), ((w / 2) as f64, (h / 2) as f64));
+            let pixels = idle.as_chunks::<4>().0;
+            assert!(pixels.iter().any(|p| p[..3] == window_palette(id).accent));
+            assert!(pixels.iter().any(|p| p[..3] == WINDOW_BADGE));
+            let split = (2. * detach_start(id, scale)) as usize;
+            assert_ne!(idle, hover);
+            for (i, (a, b)) in pixels.iter().zip(hover.as_chunks::<4>().0).enumerate() {
+                let x = i % w as usize;
+                assert!(x >= split || a == b);
+                assert!(x >= (10. * scale) as usize || a[3] == 0, "no halo");
+            }
+        }
     }
 }
 
@@ -816,7 +768,8 @@ pub(crate) fn tile_title(
     let transform = Transform::from_translate(x, y);
     frame.fill_path(&path.finish().unwrap(), &pen, FillRule::EvenOdd, transform, None);
     let mid = head * 0.5 - 1.;
-    pen.set_color_rgba8(21, 37, 51, 255);
+    let [r, g, b] = WINDOW_BADGE;
+    pen.set_color_rgba8(r, g, b, 255);
     let number = resvg::tiny_skia::Rect::from_xywh(size * 0.45, mid - size * 0.65, size * 2.1, size * 1.3).unwrap();
     frame.fill_rect(number, &pen, transform, None);
     let (fw, fh) = (frame.width() as usize, frame.height() as usize);
@@ -931,6 +884,73 @@ pub(crate) fn header_rows(width: u32) -> u32 {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SeatOverlays(std::collections::HashMap<usize, OverlayCache>);
+
+pub(crate) struct SeatLayer<'a> {
+    pub seat: usize,
+    pub arrow: bool,
+    pub x: i32,
+    pub y: i32,
+    pub scale: f32,
+    pub image: resvg::tiny_skia::PixmapRef<'a>,
+    pub changed: bool,
+}
+
+impl SeatOverlays {
+    // All destinations use physical pixels. Emit labels first so nearby arrows stay visible.
+    pub fn draw<'a>(
+        &mut self,
+        seats: impl Iterator<Item = (&'a crate::protocol::SeatPosition, f32)> + Clone,
+        bounds: Rect,
+        origin: (f64, f64),
+        logical: (f64, f64),
+        scale: f32,
+        mut paint: impl FnMut(SeatLayer<'_>),
+    ) -> bool {
+        use resvg::tiny_skia::PixmapRef;
+        let mut parked = 0;
+        let seats = seats.map(move |(a, factor)| {
+            let (u, v) = match a.x.zip(a.y) {
+                Some((x, y)) => ((x - origin.0) / logical.0, (y - origin.1) / logical.1),
+                // Keyboard-only input has no pointer. Park it without moving the Wayland seat.
+                None => {
+                    let spot = (0.15 + 0.23 * (parked % 4) as f64, 0.82 - 0.1 * (parked / 4) as f64);
+                    parked += 1;
+                    spot
+                }
+            };
+            let x = bounds.x as f64 + u * bounds.w as f64;
+            let y = bounds.y as f64 + v * bounds.h as f64;
+            (a, (x, y), scale * factor)
+        });
+        let mut animating = false;
+        for (seat, point, size) in seats.clone() {
+            let cache = self.0.entry(seat.seat).or_default();
+            if let Some((pixels, rect, changed)) = cache.seat_badge(seat, point, bounds, size) {
+                paint(SeatLayer {
+                    seat: seat.seat, arrow: false, x: rect.x as i32, y: rect.y as i32,
+                    scale: 1., image: PixmapRef::from_bytes(pixels, rect.w, rect.h).unwrap(), changed,
+                });
+            }
+            animating |= cache.animating;
+        }
+        for (seat, (x, y), size) in seats {
+            let scale = 0.44 * size;
+            let cache = &mut self.0.get_mut(&seat.seat).unwrap().cursor;
+            let changed = cache.is_none();
+            let pixels = cached(cache, (0, true, false), || cursor_rgba(0, Some(seat.seat as u64), true, false));
+            paint(SeatLayer {
+                seat: seat.seat, arrow: true,
+                x: (x as f32 - 20. * scale).round() as i32,
+                y: (y as f32 - 20. * scale).round() as i32,
+                scale, image: PixmapRef::from_bytes(pixels, 72, 72).unwrap(), changed,
+            });
+        }
+        animating
+    }
+}
+
 impl OverlayCache {
     pub fn header(
         &mut self,
@@ -962,21 +982,29 @@ impl OverlayCache {
         covered: &mut Vec<Rect>,
     ) -> Option<&'a str> {
         let badge = action.zip(anchor).and_then(|((label, alpha), point)| {
-            self.annotate_action(frame, point, window_palette(win.id), label, alpha, None)
+            let point = ((point.0 - frame.origin_x) * frame.scale, (point.1 - frame.origin_y) * frame.scale);
+            let bounds = Rect::full(frame.width, frame.height);
+            let (bar, rect, _) = self.action_bitmap(point, window_palette(win.id), label, "", bounds, frame.width as f32 / 630.)?;
+            for (i, pixel) in bar.as_chunks::<4>().0.iter().enumerate() {
+                let x = rect.x as usize + i % rect.w as usize;
+                let y = rect.y as usize + i / rect.w as usize;
+                let idx = (y * frame.width as usize + x) * 4;
+                blend_pixel(&mut frame.rgba[idx..idx + 4], pixel, alpha);
+            }
+            Some(rect)
         });
         covered.extend(badge);
         covered.extend(self.annotate(win.id, frame, cursor));
         action.filter(|_| badge.is_none()).map(|(label, _)| label)
     }
 
-    pub(crate) fn seat_badge(
+    fn seat_badge(
         &mut self,
-        frame: &mut OverlayTarget<'_>,
         seat: &crate::protocol::SeatPosition,
         point: (f64, f64),
         bounds: Rect,
         scale: f32,
-    ) -> Option<Rect> {
+    ) -> Option<(&[u8], Rect, bool)> {
         self.animating = false;
         let label = seat.action.as_deref().unwrap_or("");
         let fallback;
@@ -988,22 +1016,19 @@ impl OverlayCache {
             }
         };
         let [_, r, g, b] = SEAT_COLORS[seat.seat % SEAT_COLORS.len()].to_be_bytes();
-        self.annotate_action(frame, point, window_style([r, g, b]), label, 1., Some((name, bounds, scale)))
+        self.action_bitmap(point, window_style([r, g, b]), label, name, bounds, scale)
     }
 
-    fn annotate_action(
+    fn action_bitmap(
         &mut self,
-        frame: &mut OverlayTarget<'_>,
         anchor: (f64, f64),
         style: PillStyle,
         label: &str,
-        alpha: f32,
-        seat: Option<(&str, Rect, f32)>,
-    ) -> Option<Rect> {
+        name: &str,
+        bounds: Rect,
+        scale: f32,
+    ) -> Option<(&[u8], Rect, bool)> {
         let font = ui_font()?;
-        let (name, bounds, scale) = seat.unwrap_or((
-            "", Rect::full(frame.width, frame.height), frame.width as f32 / 630.,
-        ));
         let measure = |s: &str| s.chars().map(|c| font.advance(c, 10.)).sum::<f32>();
         let name_width = measure(name);
         let expanded = !label.is_empty();
@@ -1026,10 +1051,11 @@ impl OverlayCache {
         let width = if name.is_empty() { 120. } else { name_end + 6. + (32. + action_width) * progress };
         let w = (width * scale).round() as usize;
         let h = (32. * scale).round() as usize;
-        if frame.width < 240 || w > bounds.w as usize || h > bounds.h as usize {
+        if (name.is_empty() && bounds.w < 240) || w == 0 || h == 0 || w > bounds.w as usize || h > bounds.h as usize {
             return None;
         }
         let key = (scale.to_bits(), style, label.to_owned(), name.to_owned(), w);
+        let changed = self.action.as_ref().is_none_or(|(old, _)| old != &key);
         let bar = cached(&mut self.action, key, || {
             let mut bar = vec![0u8; w * h * 4];
             let center = w as f32 * 0.5;
@@ -1063,8 +1089,8 @@ impl OverlayCache {
             }
             bar
         });
-        let x = ((anchor.0 - frame.origin_x) * frame.scale).round() as i32;
-        let y = ((anchor.1 - frame.origin_y) * frame.scale).round() as i32;
+        let x = anchor.0.round() as i32;
+        let y = anchor.1.round() as i32;
         let gap = if name.is_empty() { 0 } else { h as i32 / 9 };
         let x = x - bounds.x as i32;
         let y = y - bounds.y as i32;
@@ -1075,16 +1101,7 @@ impl OverlayCache {
         );
         let top = if (top as i32) < y { top.saturating_sub(gap as usize) } else { top };
         let (left, top) = (left + bounds.x as usize, top + bounds.y as usize);
-        for (i, pixel) in bar.as_chunks::<4>().0.iter().enumerate() {
-            let idx = ((top + i / w) * frame.width as usize + left + i % w) * 4;
-            blend_pixel(&mut frame.rgba[idx..idx + 4], pixel, alpha);
-        }
-        Some(Rect {
-            x: left as u32,
-            y: top as u32,
-            w: w as u32,
-            h: h as u32,
-        })
+        Some((bar, Rect { x: left as u32, y: top as u32, w: w as u32, h: h as u32 }, changed))
     }
 
     fn annotate(

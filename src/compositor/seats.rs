@@ -15,7 +15,6 @@ pub(super) struct Cursor {
     window: u64,
     point: Option<(f64, f64)>,
     updated: Instant,
-    click: Option<Instant>,
     action: Option<(Instant, String)>,
 }
 
@@ -101,7 +100,6 @@ impl WayroomState {
             window: id,
             point: None,
             updated: now,
-            click: None,
             action: None,
         });
         current.updated = now;
@@ -113,8 +111,8 @@ impl WayroomState {
             self.windows[index].cursor_seat = seat;
             current.point = Some(p);
         }
-        if input.click {
-            current.click = Some(now);
+        if self.windows[index].attached && !self.dirty_attached_windows.contains(&id) {
+            self.dirty_attached_windows.push(id);
         }
         Ok(())
     }
@@ -137,28 +135,13 @@ impl WayroomState {
         })
     }
 
-    pub(super) fn seat_cursors(&self, id: u64) -> Option<Vec<(u64, AiCursorOverlay)>> {
-        if !self.multiseat() {
-            return None;
-        }
-        Some(
-            self.positions(id)
-                .filter_map(|p| {
-                    let clicked = self.seats[p.seat].cursor.as_ref().and_then(|c| c.click);
-                    Some((
-                        p.seat as u64,
-                        AiCursorOverlay {
-                            x: p.x?,
-                            y: p.y?,
-                            alpha: 1.,
-                            size: 36,
-                            active: p.age_ms < 1500,
-                            clicking: clicked.is_some_and(|t| t.elapsed().as_millis() < 350),
-                        },
-                    ))
-                })
-                .collect(),
-        )
+}
+
+impl InputSeat {
+    pub(super) fn animating(&self, id: u64) -> bool {
+        self.cursor.as_ref().filter(|c| c.window == id)
+            .and_then(|c| c.action.as_ref())
+            .is_some_and(|(at, _)| at.elapsed().as_millis() < 1650)
     }
 }
 
@@ -330,6 +313,9 @@ impl WayroomState {
                     "seat names must be at most 32 characters without controls"
                 );
                 slot.name = (!name.is_empty()).then(|| name.to_owned());
+                if let Some(cursor) = &slot.cursor {
+                    self.dirty_attached_windows.push(cursor.window);
+                }
                 vec![id]
             }
             Remove { id } => {

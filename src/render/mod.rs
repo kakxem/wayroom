@@ -2,11 +2,11 @@ mod overlay;
 pub(crate) mod pixels;
 mod shm;
 
-pub(crate) use overlay::{tile_title, cursor_rgba, header_rows, warmup_font, OverlayCache, OverlayTarget};
+pub(crate) use overlay::{tile_title, SeatOverlays, header_rows, warmup_font, OverlayCache, OverlayTarget};
 pub(crate) use shm::capture as capture_shm;
 
 pub use overlay::{attach_pill_logical_size, detach_start};
-use overlay::{build_ai_cursor_buffer, build_attach_pill_buffer, build_detach_tooltip_buffer};
+use overlay::{build_attach_pill_buffer, build_detach_tooltip_buffer};
 
 use std::fs::File;
 use std::os::fd::OwnedFd;
@@ -130,9 +130,9 @@ pub struct GpuContext {
 
 #[derive(Default)]
 struct OverlayBuffers {
-    cursors: std::collections::HashMap<(Option<u64>, bool, bool), MemoryRenderBuffer>,
+    seats: SeatOverlays,
+    textures: std::collections::HashMap<(usize, bool), MemoryRenderBuffer>,
     attach_pill_idle: Option<MemoryRenderBuffer>,
-    attach_pill_active: Option<MemoryRenderBuffer>,
     attach_pill_hover: Option<MemoryRenderBuffer>,
     detach_tooltip: Option<MemoryRenderBuffer>,
     attach_pill_scale: f64,
@@ -152,7 +152,7 @@ pub(crate) struct HostScene {
     pub layers: Vec<(Window, Point<i32, smithay::utils::Logical>)>,
     pub scale: f64,
     pub id: u64,
-    pub cursors: Vec<(Option<u64>, AiCursorOverlay)>,
+    pub cursors: Vec<crate::protocol::SeatPosition>,
     pub view: HostView,
 }
 
@@ -527,30 +527,38 @@ impl GpuContext {
         buffers.ensure_pill_buffers(id, ui_scale);
         let mut out: Vec<HostRenderElement<GlesRenderer>> = Vec::new();
         let hover_t = detach_hover_t.clamp(0.0, 1.0);
-        let mut overlay = |buffer: Option<&MemoryRenderBuffer>, pos, alpha, size, kind| {
+        let mut overlay = |buffer: Option<&MemoryRenderBuffer>, pos, alpha, src, size, kind| {
             if let Some(buf) = buffer {
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                    &mut self.renderer, pos, buf, Some(alpha), None, size, kind,
+                    &mut self.renderer, pos, buf, Some(alpha), src, size, kind,
                 ) {
-                    out.push(HostRenderElement::Memory(elem));
+                    let element = HostRenderElement::Memory(elem);
+                    if kind == Kind::Cursor { out.insert(0, element); } else { out.push(element); }
                 }
             }
         };
 
-        // A window can host several pointers. The legacy cursor keeps its window accent.
-        for &(seat, cur) in &scene.cursors {
-            if cur.alpha > 0.02 {
-                let key = (seat, cur.active, cur.clicking);
-                let buf = buffers.cursors.entry(key).or_insert_with(|| {
-                    build_ai_cursor_buffer(id, seat, cur.active, cur.clicking)
-                });
-                // Hotspot is at (10, 10) logical inside the 36x36 (72x72@2x) SDF cursor bitmap.
-                let offset = 10. * f64::from(cur.size) / 36.;
-                let tip_phys =
-                    Point::from((cur.x - offset, cur.y - offset)).to_physical_precise_round(scale);
-                overlay(Some(buf), tip_phys, cur.alpha.clamp(0., 1.), Some((cur.size, cur.size).into()), Kind::Cursor);
-            }
-        }
+        let OverlayBuffers { seats, textures, .. } = &mut *buffers;
+        let bounds = pixels::Rect::full(scene.view.width as u32, scene.view.height as u32);
+        let logical = (bounds.w as f64 / scale.x, bounds.h as f64 / scale.y);
+        seats.draw(
+            scene.cursors.iter().map(|seat| (seat, 1.)), bounds, (0., 0.), logical,
+            (ui_scale * scale.x) as f32, |layer| {
+                let key = (layer.seat, layer.arrow);
+                let (w, h) = (layer.image.width() as i32, layer.image.height() as i32);
+                if layer.changed || !textures.contains_key(&key) {
+                    textures.insert(key, MemoryRenderBuffer::from_slice(
+                        layer.image.data(), Fourcc::Abgr8888, (w, h), 1, Transform::Normal, None,
+                    ));
+                }
+                let size = ((w as f64 * layer.scale as f64 / scale.x).round() as i32,
+                            (h as f64 * layer.scale as f64 / scale.y).round() as i32);
+                // Without an explicit source Smithay crops the bitmap to the destination size.
+                let src = Rectangle::from_size((w as f64, h as f64).into());
+                overlay(textures.get(&key), (layer.x as f64, layer.y as f64).into(),
+                        1., Some(src), Some(size.into()), Kind::Cursor);
+            },
+        );
 
         // 2. Smoothly animated glassmorphic popover ("Detach") centered under the Detach button.
         if hover_t > 0.01 {
@@ -563,19 +571,17 @@ impl GpuContext {
             let slide_y = f64::from(1.0 - ease) * (-4.0 * s);
             let tip_y = pill_pos.1 + ph - 3.5 * s + slide_y;
             let tip_phys = Point::from((tip_x, tip_y)).to_physical_precise_round(scale);
-            overlay(buffers.detach_tooltip.as_ref(), tip_phys, ease, None, Kind::Unspecified);
+            overlay(buffers.detach_tooltip.as_ref(), tip_phys, ease, None, None, Kind::Unspecified);
         }
 
-        // 3. Draggable minimalist floating compositor pill with soft glow + Detach button.
+        // 3. Draggable window number and Detach button.
         let pill_buf = if hover_t > 0.25 {
             buffers.attach_pill_hover.as_ref()
-        } else if scene.cursors.iter().any(|(_, c)| c.active) {
-            buffers.attach_pill_active.as_ref()
         } else {
             buffers.attach_pill_idle.as_ref()
         };
         let pill_phys = Point::from((pill_pos.0, pill_pos.1)).to_physical_precise_round(scale);
-        overlay(pill_buf, pill_phys, 1., None, Kind::Unspecified);
+        overlay(pill_buf, pill_phys, 1., None, None, Kind::Unspecified);
 
         // 4. Underneath: the actual inner Wayland window surfaces & popups.
         let geo = window.geometry();
@@ -723,9 +729,8 @@ impl OverlayBuffers {
     fn ensure_pill_buffers(&mut self, id: u64, ui_scale: f64) {
         let s = ui_scale.clamp(1.0, 1.75);
         if self.attach_pill_idle.is_none() || self.attach_pill_scale != s {
-            self.attach_pill_idle = Some(build_attach_pill_buffer(id, false, false, s));
-            self.attach_pill_active = Some(build_attach_pill_buffer(id, true, false, s));
-            self.attach_pill_hover = Some(build_attach_pill_buffer(id, false, true, s));
+            self.attach_pill_idle = Some(build_attach_pill_buffer(id, false, s));
+            self.attach_pill_hover = Some(build_attach_pill_buffer(id, true, s));
             self.detach_tooltip = Some(build_detach_tooltip_buffer(s));
             self.attach_pill_scale = s;
         }

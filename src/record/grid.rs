@@ -5,9 +5,8 @@ use super::{
 };
 use crate::protocol::{SeatPosition, GRID_BATCH};
 use crate::render::{
-    cursor_rgba,
     pixels::{blit, Rect, H, W},
-    OverlayCache,
+    SeatOverlays,
 };
 use resvg::tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 use std::{collections::HashMap, path::Path};
@@ -385,8 +384,7 @@ struct Grid {
     pop: Option<Pop>,
     input: GridInput,
     recent: HashMap<u64, Instant>,
-    cursors: HashMap<usize, Pixmap>,
-    badges: HashMap<usize, OverlayCache>,
+    overlays: SeatOverlays,
 }
 impl Grid {
     fn new(socket: &Path) -> Result<Self> {
@@ -404,8 +402,7 @@ impl Grid {
                 dir: tempfile::tempdir_in(crate::protocol::runtime_dir())?,
             },
             recent: HashMap::new(),
-            cursors: HashMap::new(),
-            badges: HashMap::new(),
+            overlays: SeatOverlays::default(),
         })
     }
     fn select(
@@ -631,93 +628,31 @@ impl Grid {
         for (id, area, growth) in overlays {
             let tile = &self.tiles[&id];
             let cap = &tile.cap;
-            let head = f64::from(tile.header_height(area));
-            // A reflow can stretch each axis differently. Use the same output
-            // point for both overlays, including popup and decoration offsets.
-            // Keyboard input has a target but no pointer coordinates. Park the
-            // overlay in that window without moving the real Wayland pointer.
-            let seats = self.visible.iter().filter(|(window, _, _)| *window == id);
-            let mut parked = 0;
-            let seats = seats.map(move |(_, a, factor)| {
-                let (u, v) = match a.x.zip(a.y) {
-                    Some((x, y)) => ((x - cap.origin_x) / cap.logical_width,
-                                     (y - cap.origin_y) / cap.logical_height),
-                    None => {
-                        let spot = (0.15 + 0.23 * (parked % 4) as f64, 0.82 - 0.1 * (parked / 4) as f64);
-                        parked += 1;
-                        spot
-                    }
-                };
-                let x = area.x as f64 + u * area.w as f64;
-                let y = area.y as f64 + head + v * (area.h as f64 - head);
-                (a, *factor, (x, y))
-            });
-            // Draw both overlays in output pixels, independent of the window zoom.
             let ui_scale = (area.w as f32 / 520.).clamp(0.75, 1.2).min(growth * 1.2);
             if ui_scale < 0.12 {
                 continue;
             }
-            let inset = head.round() as u32;
+            let inset = tile.header_height(area).round() as u32;
             let bounds = Rect {
                 y: area.y + inset,
                 h: area.h.saturating_sub(inset),
                 ..area
             };
-            let mut target = crate::render::OverlayTarget {
-                width,
-                height,
-                origin_x: 0.,
-                origin_y: 0.,
-                scale: 1.,
-                rgba: frame.data_mut(),
-            };
-            for (a, factor, point) in seats.clone() {
-                let badge = self.badges.entry(a.seat).or_default();
-                self.covered.extend(badge.seat_badge(
-                    &mut target,
-                    a,
-                    point,
-                    bounds,
-                    ui_scale * factor,
-                ));
-                self.animating |= badge.animating;
-            }
-            for (a, factor, (x, y)) in seats {
-                let arrow_scale = 0.44 * ui_scale * factor;
-                let icon = self.cursors.entry(a.seat).or_insert_with(|| {
-                    Pixmap::from_vec(
-                        cursor_rgba(id, Some(a.seat as u64), true, false),
-                        resvg::tiny_skia::IntSize::from_wh(72, 72).unwrap(),
-                    )
-                    .unwrap()
-                });
-                let (x, y) = (
-                    (x as f32 - 20. * arrow_scale).round(),
-                    (y as f32 - 20. * arrow_scale).round(),
-                );
-                let side = (72. * arrow_scale).ceil() + 1.;
-                let (l, t) = ((x as u32).saturating_sub(1), (y as u32).saturating_sub(1));
-                let (r, b) = (
-                    ((x + side) as u32).min(width),
-                    ((y + side) as u32).min(height),
-                );
-                if l < r && t < b {
-                    self.covered.push(Rect {
-                        x: l,
-                        y: t,
-                        w: r - l,
-                        h: b - t,
-                    });
-                }
-                frame.draw_pixmap(
-                    0,
-                    0,
-                    icon.as_ref(),
-                    &paint,
-                    Transform::from_row(arrow_scale, 0., 0., arrow_scale, x, y),
-                    None,
-                );
-            }
+            let seats = self.visible.iter().filter(|(window, _, _)| *window == id)
+                .map(|(_, seat, factor)| (seat, *factor));
+            self.animating |= self.overlays.draw(
+                seats, bounds, (cap.origin_x, cap.origin_y), (cap.logical_width, cap.logical_height),
+                ui_scale, |layer| {
+                    let (x, y, s) = (layer.x as f32, layer.y as f32, layer.scale);
+                    let (l, t) = ((x as u32).saturating_sub(1), (y as u32).saturating_sub(1));
+                    let r = ((x + layer.image.width() as f32 * s + 1.).ceil() as u32).min(width);
+                    let b = ((y + layer.image.height() as f32 * s + 1.).ceil() as u32).min(height);
+                    if l < r && t < b {
+                        self.covered.push(Rect { x: l, y: t, w: r - l, h: b - t });
+                    }
+                    frame.draw_pixmap(0, 0, layer.image, &paint, Transform::from_row(s, 0., 0., s, x, y), None);
+                },
+            );
         }
     }
 }

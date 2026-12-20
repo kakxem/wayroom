@@ -529,7 +529,7 @@ impl WayroomState {
     /// headless frame callback). When `false`, the daemon idles at 0.0% CPU.
     pub fn needs_fast_tick(&self) -> bool {
         self.windows.iter().any(|w| {
-            (w.attached && (w.ai_cursor_is_animating() || w.ai_cursor_visible_last_tick))
+            (w.attached && (self.seats.iter().any(|s| s.animating(w.id)) || w.ai_cursor_visible_last_tick))
                 || (!w.attached && w.needs_frame_callback)
         })
     }
@@ -537,7 +537,7 @@ impl WayroomState {
     pub fn has_attached_overlay_animation(&self) -> bool {
         self.windows
             .iter()
-            .any(|w| w.attached && (w.ai_cursor_is_animating() || w.ai_cursor_visible_last_tick))
+            .any(|w| w.attached && (self.seats.iter().any(|s| s.animating(w.id)) || w.ai_cursor_visible_last_tick))
     }
 
     pub fn on_window_detached(&mut self, id: u64) {
@@ -800,7 +800,7 @@ impl WayroomState {
                 to_flush.push(win.wl_surface().clone());
                 to_flush.extend(win.x11_popups.iter().filter_map(|x| x.wl_surface()));
             } else if win.attached {
-                let animating = win.ai_cursor_is_animating();
+                let animating = self.seats.iter().any(|s| s.animating(win.id));
                 if animating || win.ai_cursor_visible_last_tick {
                     dirty_cursor_ids.push(win.id);
                 }
@@ -863,10 +863,7 @@ impl WayroomState {
             layers: win.popup_layers(),
             scale: win.scale,
             id,
-            cursors: match self.seat_cursors(id) {
-                Some(seats) => seats.into_iter().map(|(seat, cur)| (Some(seat), cur)).collect(),
-                None => win.ai_cursor_overlay().map(|cur| (None, cur)).into_iter().collect(),
-            },
+            cursors: self.positions(id).collect(),
             view,
         }))
     }

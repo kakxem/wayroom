@@ -31,6 +31,20 @@ fn parse_key(key: &Value, explicit: Option<&Value>) -> Result<(u32, Modifiers)> 
 }
 
 
+const GRID_OPTIONS: &[&str] = &["windows", "adaptive", "active_ms", "cursor", "no_cursor", "no_actions", "no_title", "clean"];
+
+fn capture_schema() -> Value {
+    let mut properties = management::record_schema()["inputSchema"]["properties"].take();
+    properties.as_object_mut().unwrap().retain(|k, _| GRID_OPTIONS.contains(&k.as_str()) || k == "id");
+    properties["path"] = json!({"type":"string", "description":"Local PNG path. Use a new file for a grid."});
+    properties["max_dim"] = json!({"type":"integer", "minimum":1, "description":"Single window only. Defaults to 1280."});
+    json!({
+        "name":"wayroom_capture",
+        "description":"Capture a PNG without changing focus. Choose id for a single window with popups and image_px coordinates, or windows (all, active or comma-separated IDs) for a grid overview. Grid options only apply with windows. Use a single-window capture before acting on screenshot coordinates.",
+        "inputSchema":{"type":"object", "properties":properties, "additionalProperties":false}
+    })
+}
+
 pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value) -> Result<Vec<Value>> {
     match name {
         "wayroom_seat" => {
@@ -155,13 +169,31 @@ pub(super) fn call_mcp_tool(cache: &mut McpSessionCache, name: &str, args: Value
             }
         }
         "wayroom_capture" => {
-            let id = req_u64(&args, "id")?;
-            let path = args
-                .get("path")
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| cache.next_tmp_path(&format!("win-{id}")));
+            let id = match (args.get("id"), args.get("windows")) {
+                (Some(_), None) => Some(req_u64(&args, "id")?),
+                (None, Some(_)) => None,
+                _ => bail!("supply exactly one of id or windows"),
+            };
+            let allowed = if id.is_some() { &["id", "max_dim"][..] } else { GRID_OPTIONS };
+            for key in args.as_object().context("expected capture options")?.keys() {
+                if key != "path" && !allowed.contains(&key.as_str()) {
+                    bail!("invalid capture option {key}. Use id with max_dim or windows with grid options");
+                }
+            }
+            let prefix = id.map_or_else(|| "grid".into(), |id| format!("win-{id}"));
+            let path = match args.get("path") {
+                Some(path) => path.as_str().context("expected PNG path")?.to_owned(),
+                None => cache.next_tmp_path(&prefix),
+            };
             let path = std::path::absolute(path)?.to_string_lossy().into_owned();
+            let Some(id) = id else {
+                // A composite has no single image_px transform. Keep the per-window cache intact.
+                let mut args = args;
+                args["path"] = json!(path);
+                let options = crate::record::Options::from_mcp(&args)?;
+                let (width, height, windows) = options.grid_snapshot(&management::socket())?;
+                return png_content(&path, text_json(&json!({ "path":path,"width":width,"height":height,"windows":windows })));
+            };
             let max_dim = Some(opt_u32(&args, "max_dim")?.unwrap_or(1280));
             let IpcData::Capture(cap) = send_ipc(&IpcRequest::CaptureWindow { id, path, max_dim, instance: None })?
             else {
@@ -537,19 +569,7 @@ pub(super) fn mcp_tool_definitions() -> Value {
                 }
             }
         },
-        {
-            "name": "wayroom_capture",
-            "description": "Render and capture a Wayroom window (including active GTK4/Wayland xdg_popups) as a PNG without moving or focusing host windows.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "path": { "type": "string" },
-                    "max_dim": { "type": "integer", "default": 1280 }
-                },
-                "required": ["id"]
-            }
-        },
+        capture_schema(),
         {
             "name": "wayroom_act",
             "description": "Execute one or more actions (click, move, drag, scroll, key, type, wait, mouse_down/up, key_down/up. Pair presses in one call on one window. Unreleased inputs are released at batch end) inside isolated compositor windows in a single call. Returns updated PNG capture + popup_count/popup_rects by default (set capture=false or capture_after_ms=0 to skip).",

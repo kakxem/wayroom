@@ -2,6 +2,7 @@ mod canvas;
 mod damage;
 mod deferred;
 mod live;
+mod grid;
 mod patch;
 mod source;
 mod stream;
@@ -10,7 +11,7 @@ mod transition;
 pub(crate) use deferred::InputLog;
 pub(crate) use source::SourceCache;
 
-use crate::{protocol::WindowInfo, IpcData, IpcRequest};
+use crate::{protocol::{Pixels, WindowInfo}, IpcData, IpcRequest};
 use anyhow::{bail, Context, Result};
 use std::{
     os::unix::process::CommandExt,
@@ -45,6 +46,10 @@ struct Revision {
 }
 
 impl Revision {
+    fn matches(&self, win: &WindowInfo) -> bool {
+        self.id == win.id && self.commit == win.commit_seq && self.popups == win.popups
+    }
+
     fn new(win: &WindowInfo) -> Self {
         Self { id: win.id, commit: win.commit_seq, popups: win.popups.clone() }
     }
@@ -64,16 +69,11 @@ impl Source {
     fn capture(&self, id: u64) -> Result<Option<Pixels>> {
         let req = IpcRequest::RecordSource { id, path: self.path.clone(), size: self.size };
         match crate::mcp::ipc_at(&self.socket, &req, false)? {
-            IpcData::RecordPixels { capture, changes } => Ok(Some(Pixels { capture, changes })),
+            IpcData::RecordPixels(pixels) => Ok(Some(pixels)),
             IpcData::FramePending => Ok(None),
             _ => bail!("unexpected recording response"),
         }
     }
-}
-
-struct Pixels {
-    capture: crate::protocol::CaptureResult,
-    changes: Option<Vec<crate::render::pixels::Rect>>,
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -83,17 +83,29 @@ extern "C" fn stop(_: i32) {
 
 #[derive(clap::Args)]
 pub struct Options {
+    /// Compose all windows, recently active windows, or comma-separated window IDs.
+    #[arg(long, conflicts_with_all=["id","deferred"])]
+    windows: Option<grid::Selection>,
+    /// Fit grid resolution to the initial windows, up to 1920x1080.
+    #[arg(long, requires="windows")]
+    adaptive: bool,
+    /// Retain recently used windows in the active grid.
+    #[arg(long, default_value_t=2200, value_parser=clap::value_parser!(u64).range(1..))]
+    active_ms: u64,
+    /// Only draw this seat's cursor in a grid.
+    #[arg(long, requires="windows",value_parser=clap::value_parser!(u32).range(0..32))]
+    cursor: Option<u32>,
     id: Option<u64>,
     #[arg(short, long)]
     pub(crate) output: PathBuf,
-    #[arg(long,value_parser=clap::value_parser!(u32).range(1..=60),default_value_t=30)]
+    #[arg(long,value_parser=clap::value_parser!(u32).range(1..=120),default_value_t=60)]
     fps: u32,
     #[arg(long,value_parser=clap::value_parser!(u64).range(1..=86400))]
     duration: Option<u64>,
     /// Record just the app, without the window label, agent cursor or action indicators.
     #[arg(long)]
     clean: bool,
-    /// Cut directly between windows when recording follows focus.
+    /// Cut directly between windows and skip cursor handoffs in grids.
     #[arg(long)]
     no_transitions: bool,
     /// Render overlays after capture. Uses temporary disk space until export finishes.
@@ -137,14 +149,14 @@ impl Options {
         let mut argv = vec!["wayroom".to_owned(), "record".to_owned()];
         let path = args["path"].as_str().context("missing output path")?;
         argv.push(format!("--output={path}"));
-        for key in ["deferred", "clean", "no_cursor", "no_actions", "no_title", "no_transitions"] {
+        for key in ["adaptive", "deferred", "clean", "no_cursor", "no_actions", "no_title", "no_transitions"] {
             if let Some(value) = args.get(key) {
                 if value.as_bool().with_context(|| format!("{key} must be a boolean"))? {
                     argv.push(format!("--{}", key.replace('_', "-")));
                 }
             }
         }
-        for key in ["encoder", "codec", "device"] {
+        for key in ["encoder", "codec", "device", "windows"] {
             if let Some(v) = args.get(key) {
                 argv.push(format!(
                     "--{key}={}",
@@ -152,10 +164,10 @@ impl Options {
                 ));
             }
         }
-        for key in ["fps", "duration"] {
+        for key in ["fps", "duration", "cursor", "active_ms"] {
             if let Some(v) = args.get(key) {
                 argv.push(format!(
-                    "--{key}={}",
+                    "--{}={}", key.replace('_', "-"),
                     v.as_u64().context("expected integer")?
                 ));
             }
@@ -296,6 +308,10 @@ impl Options {
         if self.output.try_exists()? {
             bail!("output exists")
         }
+        if self.output.extension().is_some_and(|s| s == "png") && self.windows.is_some() {
+            anyhow::ensure!(ready.is_none(), "use wayroom_capture with windows for a PNG");
+            return self.grid_snapshot(socket).map(|_| ());
+        }
         let mut chosen = None;
         for k in ["vaapi", "nvenc", "vulkan", "v4l2", "cpu"] {
             if (self.encoder != "auto" && self.encoder != k)
@@ -315,10 +331,7 @@ impl Options {
         else {
             bail!("missing status")
         };
-        if !initial
-            .windows
-            .iter()
-            .any(|w| self.id.is_none_or(|id| w.id == id))
+        if self.windows.is_none() && !initial.windows.iter().any(|w| self.id.is_none_or(|id| w.id == id))
         {
             bail!("no matching window")
         }
@@ -333,6 +346,9 @@ impl Options {
             return self.record_deferred(socket, stop_flag, ready, kind);
         }
         self.encode(kind, Some(&self.output), |pipe| {
+            if self.windows.is_some() {
+                return self.record_grid(socket, stop_flag, ready, kind, pipe);
+            }
             self.record_live(socket, stop_flag, ready, kind, pipe, &initial.windows)
         })?;
         Ok(())

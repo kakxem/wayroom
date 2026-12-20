@@ -13,6 +13,15 @@ fn element(id: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 pub(super) fn header(pipe: &mut impl Write, fps: u32) -> io::Result<()> {
+    sized_header(pipe, fps, W, H)
+}
+
+pub(super) fn sized_header(
+    pipe: &mut impl Write,
+    fps: u32,
+    width: u32,
+    height: u32,
+) -> io::Result<()> {
     let ebml = [
         element(&[0x42, 0x82], b"matroska"),
         element(&[0x42, 0x87], &[4]),
@@ -35,8 +44,8 @@ pub(super) fn header(pipe: &mut impl Write, fps: u32) -> io::Result<()> {
     ]
     .concat();
     let video = [
-        element(&[0xb0], &(W as u16).to_be_bytes()),
-        element(&[0xba], &(H as u16).to_be_bytes()),
+        element(&[0xb0], &(width as u16).to_be_bytes()),
+        element(&[0xba], &(height as u16).to_be_bytes()),
         element(&[0x2e, 0xb5, 0x24], b"I420"),
         element(&[0x55, 0xb0], &colour),
     ]
@@ -64,14 +73,14 @@ pub(super) fn frame(
 ) -> io::Result<()> {
     debug_assert_eq!(
         planes.map(<[u8]>::len),
-        [(W * H) as usize, (W * H / 4) as usize, (W * H / 4) as usize]
+        [planes[0].len(), planes[0].len() / 4, planes[0].len() / 4]
     );
     // Each cluster contains one keyframe at offset zero, with absolute time
     // calculated from the tick so fractional frame periods never accumulate.
     let ms = (tick * 1000 + u64::from(fps) / 2) / u64::from(fps);
     let time = element(&[0xe7], &ms.to_be_bytes());
     let block = [0x81, 0, 0, 0x80];
-    let len = block.len() + (W * H * 3 / 2) as usize;
+    let len = block.len() + planes[0].len() * 3 / 2;
     let prefix = [
         &[0x1f, 0x43, 0xb6, 0x75][..],
         &size(time.len() + 5 + len),

@@ -2,7 +2,7 @@
 //! the process boundary as a full screen. Fallbacks always rewrite the file.
 use super::damage;
 use crate::{
-    protocol::{CaptureResult, IpcData},
+    protocol::{CaptureResult, Pixels},
     render::RenderedCapture,
 };
 use anyhow::{Context, Result};
@@ -14,6 +14,8 @@ use std::{
     os::unix::fs::FileExt,
     time::{Duration, Instant},
 };
+
+pub(super) const BUDGET: usize = 32 * 1024 * 1024;
 
 struct Source {
     id: u64,
@@ -32,7 +34,7 @@ impl SourceCache {
         });
     }
 
-    pub fn write(&mut self, id: u64, path: String, frame: RenderedCapture) -> Result<IpcData> {
+    pub fn write(&mut self, id: u64, path: String, frame: RenderedCapture) -> Result<Pixels> {
         let cap = CaptureResult {
             instance: None,
             path,
@@ -51,7 +53,7 @@ impl SourceCache {
             .write(true)
             .truncate(false)
             .open(&cap.path)?;
-        // A recorder owns one path. Remove its old baseline before writing so
+        // Each recorder owns its scratch paths. Remove its old baseline before writing so
         // a partial write can never be used as the basis for the next delta.
         let old = self
             .0
@@ -78,10 +80,9 @@ impl SourceCache {
         };
         // Share a fixed budget across concurrent recorders. Bound the entry
         // count as well, even for tiny windows.
-        const BUDGET: usize = 32 * 1024 * 1024;
         if image.data().len() <= BUDGET {
             let mut used = self.0.iter().map(|s| s.image.data().len()).sum::<usize>();
-            while self.0.len() >= 8 || used + image.data().len() > BUDGET {
+            while self.0.len() >= 32 || used + image.data().len() > BUDGET {
                 used -= self.0.pop_front().unwrap().image.data().len();
             }
             self.0.push_back(Source {
@@ -91,7 +92,7 @@ impl SourceCache {
                 last: Instant::now(),
             });
         }
-        Ok(IpcData::RecordPixels {
+        Ok(Pixels {
             capture: cap,
             changes,
         })
@@ -191,11 +192,7 @@ mod tests {
                 scale: 1.,
                 rgba: pixels.to_vec(),
             };
-            let IpcData::RecordPixels { changes, .. } =
-                cache.write(id, path.to_owned(), frame).unwrap()
-            else {
-                panic!()
-            };
+            let changes = cache.write(id, path.to_owned(), frame).unwrap().changes;
             assert_eq!(
                 std::fs::read(path)
                     .unwrap()

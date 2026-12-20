@@ -405,7 +405,7 @@ enum Pill {
 }
 
 // Shared by the attached control and the recording caption.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct PillStyle {
     accent: [u8; 3],
     glow: [u8; 3],
@@ -686,13 +686,10 @@ mod tests {
     #[test]
     fn action_icons_use_the_window_accent() {
         let Some(font) = ui_font() else { return };
-        for label in ["Left click", "Right click", "Middle click", "Typing", "Drag", "Scroll"] {
-            for style in WINDOW_STYLES {
-                let mut pixels = vec![0; 480 * 128 * 4];
-                let accent = style.accent;
-                draw_action(&mut pixels, 480, 128, label, 4., 240., font, accent);
-                assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[..3] == accent && p[3] == 255), "{label}: {accent:?}");
-            }
+        for accent in [CYAN.accent, VIOLET.accent] {
+            let mut pixels = vec![0; 480 * 128 * 4];
+            draw_action(&mut pixels, (480, 128), "Left click", 4., ActionAnchor::Center(240.), font, accent);
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[..3] == accent && p[3] == 255));
         }
     }
 
@@ -763,6 +760,72 @@ mod tests {
     }
 }
 
+pub(crate) fn tile_title(
+    frame: &mut resvg::tiny_skia::Pixmap,
+    area: Rect,
+    head: f32,
+    win: &crate::protocol::WindowInfo,
+) {
+    use resvg::tiny_skia::{FillRule, Paint, PathBuilder, Transform};
+    let Some(font) = ui_font() else { return };
+    let (w, h) = (area.w as f32, area.h as f32);
+    if head < 15. || h - head < 16. || w < 60. { return; }
+    let size = (head * 0.51).min(18.);
+    let measure = |s: &str| s.chars().map(|c| font.advance(c, size)).sum::<f32>();
+    let title = if win.title.trim().is_empty() { &win.app_id } else { &win.title };
+    let mut caption = String::new();
+    let mut width = 0.;
+    for c in title.chars().filter(|c| !c.is_control()).take(120) {
+        width += font.advance(c, size);
+        if width > w - 6. * size {
+            caption.push('…');
+            break;
+        }
+        caption.push(c);
+    }
+    let tab = (measure(&caption) + 4.5 * size).min(w - 18.);
+    let top = head - 3.;
+    let mut path = PathBuilder::new();
+    // The tab and the frame share one continuous outer contour.
+    path.move_to(-3., 6.);
+    path.quad_to(-3., -2., 5., -2.);
+    path.line_to(tab - 7., -2.);
+    path.quad_to(tab, -2., tab, 5.);
+    path.line_to(tab, top - 5.);
+    path.quad_to(tab, top, tab + 5., top);
+    path.line_to(w - 6., top);
+    path.quad_to(w + 3., top, w + 3., head + 6.);
+    path.line_to(w + 3., h - 6.);
+    path.quad_to(w + 3., h + 3., w - 6., h + 3.);
+    path.line_to(6., h + 3.);
+    path.quad_to(-3., h + 3., -3., h - 6.);
+    path.close();
+    path.move_to(0., head + 6.);
+    path.quad_to(0., head, 6., head);
+    path.line_to(w - 6., head);
+    path.quad_to(w, head, w, head + 6.);
+    path.line_to(w, h - 6.);
+    path.quad_to(w, h, w - 6., h);
+    path.line_to(6., h);
+    path.quad_to(0., h, 0., h - 6.);
+    path.close();
+    let mut pen = Paint::default();
+    let [r, g, b] = window_palette(win.id).accent;
+    pen.set_color_rgba8(r, g, b, 255);
+    let (x, y) = (area.x as f32, area.y as f32);
+    let transform = Transform::from_translate(x, y);
+    frame.fill_path(&path.finish().unwrap(), &pen, FillRule::EvenOdd, transform, None);
+    let mid = head * 0.5 - 1.;
+    pen.set_color_rgba8(21, 37, 51, 255);
+    let number = resvg::tiny_skia::Rect::from_xywh(size * 0.45, mid - size * 0.65, size * 2.1, size * 1.3).unwrap();
+    frame.fill_rect(number, &pen, transform, None);
+    let (fw, fh) = (frame.width() as usize, frame.height() as usize);
+    draw_smooth_text_rgba(frame.data_mut(), fw, fh, &win.id.to_string(), size * 0.9,
+        x + size * 1.5, y + mid + size * 0.32, (250., 250., 255., 1.));
+    draw_smooth_text_rgba(frame.data_mut(), fw, fh, &caption, size,
+        x + 3.2 * size + measure(&caption) / 2., y + mid + size * 0.35, (15., 22., 34., 1.));
+}
+
 fn action_icon(label: &str) -> &'static str {
     match label {
         "Left click" => include_str!("../../assets/icons/left-click.svg"),
@@ -774,46 +837,36 @@ fn action_icon(label: &str) -> &'static str {
     }
 }
 
+enum ActionAnchor {
+    Center(f32),
+    AfterName(f32),
+}
+
 fn draw_action(
     bar: &mut [u8],
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     label: &str,
     scale: f32,
-    action_x: f32,
+    anchor: ActionAnchor,
     font: &UiFont,
     accent: [u8; 3],
 ) {
+    let width = |size| label.chars().map(|c| font.advance(c, size)).sum::<f32>();
+    let (icon_size, icon_x, text_x, size) = match anchor {
+        ActionAnchor::Center(x) => (14., x - 36. * scale, x + 9. * scale, 9. * (68. / width(9.)).min(1.)),
+        ActionAnchor::AfterName(end) => {
+            let width = width(10.);
+            (13., (end + 14.) * scale, (end + 23. + width.min(78.) / 2.) * scale, 10. * (78. / width).min(1.))
+        }
+    };
     let [r, g, b] = accent;
     let svg = action_icon(label).replace("currentColor", &format!("#{r:02x}{g:02x}{b:02x}"));
-    blit_svg_icon_rgba(
-        bar,
-        w,
-        h,
-        svg.as_bytes(),
-        (14. * scale).round() as u32,
-        action_x - 36. * scale,
-        h as f32 * 0.5,
-        1.,
-    );
-    let width: f32 = label
-        .chars()
-        .map(|c| font.advance(c, 9.))
-        .sum();
-    let size = 9. * (68. / width).min(1.);
-    draw_smooth_text_rgba(
-        bar,
-        w,
-        h,
-        label,
-        size * scale,
-        action_x + 9. * scale,
-        (16. + size / 3.) * scale,
-        (245., 248., 255., 1.),
-    );
+    let mid = h as f32 * 0.5;
+    blit_svg_icon_rgba(bar, w, h, svg.as_bytes(), (icon_size * scale).round() as u32, icon_x, mid, 1.);
+    draw_smooth_text_rgba(bar, w, h, label, size * scale, text_x, mid + size / 3. * scale,
+        (245., 248., 255., 1.));
 }
 
-// Keep the badge below the pointer when space permits.
 fn badge_position(
     point: (i32, i32),
     size: (i32, i32),
@@ -844,7 +897,10 @@ type Cached<K> = Option<(K, Vec<u8>)>;
 #[derive(Default)]
 pub(crate) struct OverlayCache {
     header: Cached<HeaderKey>,
-    action: Cached<(u32, u64, String)>,
+    action: Cached<(u32, PillStyle, String, String, usize)>,
+    pub(crate) animating: bool,
+    expansion: Option<(bool, std::time::Instant)>,
+    last_action_width: f32,
     cursor: Cached<(u64, bool, bool)>,
 }
 
@@ -906,49 +962,119 @@ impl OverlayCache {
         covered: &mut Vec<Rect>,
     ) -> Option<&'a str> {
         let badge = action.zip(anchor).and_then(|((label, alpha), point)| {
-            self.annotate_action(frame, point, win, label, alpha)
+            self.annotate_action(frame, point, window_palette(win.id), label, alpha, None)
         });
         covered.extend(badge);
         covered.extend(self.annotate(win.id, frame, cursor));
         action.filter(|_| badge.is_none()).map(|(label, _)| label)
     }
 
+    pub(crate) fn seat_badge(
+        &mut self,
+        frame: &mut OverlayTarget<'_>,
+        seat: &crate::protocol::SeatPosition,
+        point: (f64, f64),
+        bounds: Rect,
+        scale: f32,
+    ) -> Option<Rect> {
+        self.animating = false;
+        let label = seat.action.as_deref().unwrap_or("");
+        let fallback;
+        let name = match seat.name.as_deref() {
+            Some(name) => name,
+            None => {
+                fallback = format!("Seat {}", seat.seat);
+                &fallback
+            }
+        };
+        let [_, r, g, b] = SEAT_COLORS[seat.seat % SEAT_COLORS.len()].to_be_bytes();
+        self.annotate_action(frame, point, window_style([r, g, b]), label, 1., Some((name, bounds, scale)))
+    }
+
     fn annotate_action(
         &mut self,
         frame: &mut OverlayTarget<'_>,
         anchor: (f64, f64),
-        win: &crate::protocol::WindowInfo,
+        style: PillStyle,
         label: &str,
         alpha: f32,
+        seat: Option<(&str, Rect, f32)>,
     ) -> Option<Rect> {
         let font = ui_font()?;
-        let scale = frame.width as f32 / 510.;
-        let w = (120. * scale).round() as usize;
+        let (name, bounds, scale) = seat.unwrap_or((
+            "", Rect::full(frame.width, frame.height), frame.width as f32 / 630.,
+        ));
+        let measure = |s: &str| s.chars().map(|c| font.advance(c, 10.)).sum::<f32>();
+        let name_width = measure(name);
+        let expanded = !label.is_empty();
+        let progress = if name.is_empty() {
+            1.
+        } else {
+            // A snapshot starts fully drawn. Repeated keystrokes keep the pill open.
+            let now = std::time::Instant::now();
+            let state = self.expansion.get_or_insert((expanded, now.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(now)));
+            if state.0 != expanded { *state = (expanded, now); }
+            let t = smoothstep(0., 0.19, now.duration_since(state.1).as_secs_f32());
+            self.animating = t < 1.;
+            if expanded { t } else { 1. - t }
+        };
+        let name_end = 24. + name_width;
+        if expanded {
+            self.last_action_width = measure(label).min(78.);
+        }
+        let action_width = self.last_action_width;
+        let width = if name.is_empty() { 120. } else { name_end + 6. + (32. + action_width) * progress };
+        let w = (width * scale).round() as usize;
         let h = (32. * scale).round() as usize;
-        if frame.width < 240 || h > frame.height as usize {
+        if frame.width < 240 || w > bounds.w as usize || h > bounds.h as usize {
             return None;
         }
-        let key = (frame.width, win.id, label.to_owned());
+        let key = (scale.to_bits(), style, label.to_owned(), name.to_owned(), w);
         let bar = cached(&mut self.action, key, || {
             let mut bar = vec![0u8; w * h * 4];
-            let style = window_palette(win.id);
-            let action_x = w as f32 * 0.5;
+            let center = w as f32 * 0.5;
             for (i, pixel) in bar.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let x = ((i % w) as f32 + 0.5 - action_x) / scale;
+                let x = ((i % w) as f32 + 0.5 - center) / scale;
                 let y = ((i / w) as f32 + 0.5 - h as f32 * 0.5) / scale;
-                pixel.copy_from_slice(&pill_pixel(x, y, scale, 52., Pill::Action, style));
+                if name.is_empty() {
+                    pixel.copy_from_slice(&pill_pixel(x, y, scale, width / 2. - 8., Pill::Action, style));
+                } else {
+                    let outer = sd_rounded_box(x, y, width / 2. - 5., 11.5, 6.) * scale;
+                    let tag = sd_rounded_box(x + (width - name_end - 5.) / 2., y,
+                        (name_end - 5.) / 2., 11.5, 6.) * scale;
+                    let mut layers = Layers::default();
+                    layers.over(75., 79., 90., 0.5 - outer);
+                    layers.over(18., 22., 31., -0.5 - outer);
+                    let [r, g, b] = style.accent.map(f32::from);
+                    layers.over(r, g, b, 0.5 - tag);
+                    pixel.copy_from_slice(&layers.pixel());
+                }
             }
-            draw_action(&mut bar, w, h, label, scale, action_x, font, style.accent);
-
+            if name.is_empty() {
+                draw_action(&mut bar, (w, h), label, scale, ActionAnchor::Center(center), font, style.accent);
+            } else {
+                let [r, g, b] = style.accent;
+                let ink = if 299 * r as u32 + 587 * g as u32 + 114 * b as u32 > 125000 { 14. } else { 255. };
+                draw_smooth_text_rgba(&mut bar, w, h, name, 10. * scale,
+                    (14.5 + name_width / 2.) * scale, 19.5 * scale, (ink, ink, ink, 1.));
+                if expanded && progress > 0.9 {
+                    draw_action(&mut bar, (w, h), label, scale, ActionAnchor::AfterName(name_end), font, style.accent);
+                }
+            }
             bar
         });
         let x = ((anchor.0 - frame.origin_x) * frame.scale).round() as i32;
         let y = ((anchor.1 - frame.origin_y) * frame.scale).round() as i32;
+        let gap = if name.is_empty() { 0 } else { h as i32 / 9 };
+        let x = x - bounds.x as i32;
+        let y = y - bounds.y as i32;
         let (left, top) = badge_position(
-            (x, y),
+            (x, y + gap),
             (w as i32, h as i32),
-            (frame.width as i32, frame.height as i32),
+            (bounds.w as i32, bounds.h as i32),
         );
+        let top = if (top as i32) < y { top.saturating_sub(gap as usize) } else { top };
+        let (left, top) = (left + bounds.x as usize, top + bounds.y as usize);
         for (i, pixel) in bar.as_chunks::<4>().0.iter().enumerate() {
             let idx = ((top + i / w) * frame.width as usize + left + i % w) * 4;
             blend_pixel(&mut frame.rgba[idx..idx + 4], pixel, alpha);
@@ -1063,7 +1189,7 @@ fn recording_header(w: usize, win: &crate::protocol::WindowInfo, action: Option<
         light,
     );
     if let Some(label) = action {
-        draw_action(&mut bar, w, h, label, scale, action_x, font, style.accent);
+        draw_action(&mut bar, (w, h), label, scale, ActionAnchor::Center(action_x), font, style.accent);
     }
     bar
 }

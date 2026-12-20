@@ -251,19 +251,37 @@ pub(super) fn handle_ipc_connection(app: &mut AppData, stream: UnixStream) {
     }
 }
 
+fn record_source(
+    app: &mut AppData,
+    id: u64,
+    path: String,
+    size: crate::protocol::CaptureSize,
+) -> Result<Option<crate::protocol::Pixels>> {
+    if app.compositor.find_window(id).is_none() {
+        return Ok(None);
+    }
+    app.compositor.sample_window(id, size)?
+        .map(|frame| app.source.write(id, path, frame))
+        .transpose()
+}
+
 fn handle_sync_request(app: &mut AppData, req: IpcRequest, stream: &UnixStream) -> Result<IpcData> {
     match req {
         IpcRequest::AcquireSeat => app.compositor.acquire_seat(stream.try_clone()?),
         IpcRequest::Seats(command) => app.compositor.manage_seats(command),
-        IpcRequest::RecordSource { id, path, size } => {
-            if app.compositor.find_window(id).is_none() {
-                return Ok(IpcData::FramePending);
+        IpcRequest::RecordSource { id, path, size } => Ok(record_source(app, id, path, size)?
+            .map_or(IpcData::FramePending, IpcData::RecordPixels)),
+        IpcRequest::RecordWindows => Ok(IpcData::RecordWindows(app.compositor.window_infos())),
+        IpcRequest::RecordGrid { sources } => {
+            anyhow::ensure!(sources.len() <= crate::protocol::GRID_BATCH, "grid batch too large");
+            let mut frames = Vec::new();
+            for (id, path) in sources {
+                let size = crate::protocol::CaptureSize::Video { title: false };
+                if let Some(frame) = record_source(app, id, path, size)? {
+                    frames.push((id, frame));
+                }
             }
-            // Compress in the recorder, never on the compositor's input thread.
-            let Some(frame) = app.compositor.sample_window(id, size)? else {
-                return Ok(IpcData::FramePending);
-            };
-            app.source.write(id, path, frame)
+            Ok(IpcData::RecordGrid(frames))
         }
         IpcRequest::RecordPoll { after, live } => {
             let state = &mut app.compositor;

@@ -290,7 +290,7 @@ fn dispatch_mcp_method(cache: &mut McpSessionCache, method: &str, params: Value)
                     "name": "wayroom",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Wayroom runs Linux apps in the background. Check window IDs with wayroom_status. Keep windows detached unless asked to show them. Default to wayroom_capture for unfamiliar screens, visual checks, and one-off clicks. Use a filtered wayroom_observe for a known named control, especially for repeated tasks or changing layouts. Click a ref only for one unambiguous enabled match. On missing, ambiguous, stale or failed results, take a fresh screenshot immediately. Check the effect before retrying an action. If accessibility fails in this view, continue visually. wayroom_act returns a PNG by default. Use image_px for screenshot coordinates, capture=false to skip the PNG, and include_elements=true to request accessibility data. Use wayroom_seat to name your automatic seat or create additional seats for a shared connection. Use wayroom_session to manage named sessions and wayroom_record to start, check or stop an MP4 in the selected session. Sessions share user files."
+                "instructions": "Wayroom runs Linux apps in the background. Check window IDs with wayroom_status. Keep windows detached unless asked to show them. Use wayroom_capture with id for a window and image_px actions, or windows for a grid overview. Use a filtered wayroom_observe for a known named control, especially for repeated tasks or changing layouts. Click a ref only for one unambiguous enabled match. On missing, ambiguous, stale or failed results, take a fresh screenshot immediately. Check the effect before retrying an action. If accessibility fails in this view, continue visually. wayroom_act returns a PNG by default. Use image_px for screenshot coordinates, capture=false to skip the PNG, and include_elements=true to request accessibility data. Use wayroom_seat to name your automatic seat or create additional seats for a shared connection. Use wayroom_session to manage named sessions and wayroom_record to start, check or stop an MP4 in the selected session. Sessions share user files."
             }))
         }
         "ping" => Ok(json!({})),
@@ -356,11 +356,15 @@ fn maybe_capture_after(
 }
 
 fn capture_to_mcp_content(cap: &CaptureResult) -> Result<Vec<Value>> {
-    let bytes = std::fs::read(&cap.path)
-        .with_context(|| format!("failed reading captured PNG at {}", cap.path))?;
+    png_content(&cap.path, text_json(cap))
+}
+
+fn png_content(path: &str, metadata: Value) -> Result<Vec<Value>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed reading captured PNG at {path}"))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(vec![
-        text_json(cap),
+        metadata,
         json!({
             "type": "image",
             "data": b64,

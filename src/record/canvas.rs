@@ -11,6 +11,7 @@ use yuv::{
 };
 
 use pixels::{H, W};
+#[cfg(test)]
 const AREA: usize = (W * H) as usize;
 // The YUV converter borrows height * stride bytes from the first pixel.
 // An x offset can borrow into the next row except at the bottom of the
@@ -44,6 +45,8 @@ pub(super) fn read_frame(
 // Reserve an extra stride so an offset, bottom-edge region can borrow
 // whole rows without crossing a plane boundary. Send only the visible rows.
 pub(super) struct Canvas {
+    width: u32,
+    height: u32,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
@@ -52,17 +55,25 @@ pub(super) struct Canvas {
 }
 impl Canvas {
     pub fn new() -> Self {
+        Self::sized(W, H)
+    }
+
+    pub fn sized(width: u32, height: u32) -> Self {
+        let area = (width * height) as usize;
         Self {
-            y: vec![16; AREA + W as usize],
-            u: vec![128; AREA / 4 + W as usize / 2],
-            v: vec![128; AREA / 4 + W as usize / 2],
+            width,
+            height,
+            y: vec![16; area + width as usize],
+            u: vec![128; area / 4 + width as usize / 2],
+            v: vec![128; area / 4 + width as usize / 2],
             scaled: None,
-            area: Rect::full(W, H),
+            area: Rect::full(width, height),
         }
     }
 
     pub fn planes(&self) -> [&[u8]; 3] {
-        [&self.y[..AREA], &self.u[..AREA / 4], &self.v[..AREA / 4]]
+        let area = (self.width * self.height) as usize;
+        [&self.y[..area], &self.u[..area / 4], &self.v[..area / 4]]
     }
 
     pub fn update(&mut self, frame: &mut Pixmap) -> Result<bool> {
@@ -75,7 +86,15 @@ impl Canvas {
             return Ok(false);
         }
         let (w, h) = (frame.width(), frame.height());
-        let area = fit(w, h);
+        let area = if (w, h) == (self.width, self.height) {
+            Rect::full(w, h)
+        } else {
+            anyhow::ensure!(
+                (self.width, self.height) == (W, H),
+                "grid resolution changed"
+            );
+            fit(w, h)
+        };
         let regions = super::damage::scaled(changed, w, h, area);
         if self.area != area {
             self.y.fill(16);
@@ -103,16 +122,16 @@ impl Canvas {
             let h = clip.h;
             let (left, w) = rgba_span(clip, area);
             let x = area.x + left;
-            let p = (y * W + x) as usize;
-            let c = (y / 2 * (W / 2) + x / 2) as usize;
-            let count = (h * W) as usize;
+            let p = (y * self.width + x) as usize;
+            let c = (y / 2 * (self.width / 2) + x / 2) as usize;
+            let count = (h * self.width) as usize;
             let mut dst = YuvPlanarImageMut {
                 y_plane: Borrowed(&mut self.y[p..p + count]),
-                y_stride: W,
+                y_stride: self.width,
                 u_plane: Borrowed(&mut self.u[c..c + count / 4]),
-                u_stride: W / 2,
+                u_stride: self.width / 2,
                 v_plane: Borrowed(&mut self.v[c..c + count / 4]),
-                v_stride: W / 2,
+                v_stride: self.width / 2,
                 width: w,
                 height: h,
             };
@@ -180,6 +199,23 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_damage_uses_the_canvas_chroma_stride() {
+        for (w, h) in [(1162, 778), (1920, 644)] {
+            let mut frame = Pixmap::new(w, h).unwrap();
+            let mut incremental = Canvas::sized(w, h);
+            incremental.update(&mut frame).unwrap();
+            let old = frame.clone();
+            let p = ((h - 12) * w + 320) as usize * 4;
+            frame.data_mut()[p..p + 4].copy_from_slice(&[255, 0, 0, 255]);
+            let changes = damage::between(&frame, &old);
+            incremental.repaint(&mut frame, &changes).unwrap();
+            let mut full = Canvas::sized(w, h);
+            full.update(&mut frame).unwrap();
+            assert!(incremental.planes() == full.planes());
+        }
+    }
+
+    #[test]
     fn incremental_update_matches_a_complete_render() {
         let mut incremental = Canvas::new();
         let mut reference = Canvas::new();
@@ -212,7 +248,10 @@ mod tests {
             let changes = damage::between(&frame, &old);
             assert!(incremental.repaint(&mut frame, &changes).unwrap());
             reference.update(&mut frame).unwrap();
-            assert!(reference.planes() == incremental.planes(), "incomplete update for {w}x{h}");
+            assert!(
+                reference.planes() == incremental.planes(),
+                "incomplete update for {w}x{h}"
+            );
         }
     }
 }

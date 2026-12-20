@@ -154,22 +154,22 @@ impl Live {
     }
 }
 
-struct Frame {
-    image: Pixmap,
-    damage: Vec<Rect>,
+pub(super) struct Frame {
+    pub image: Pixmap,
+    pub damage: Vec<Rect>,
 }
 
 // Allow at most one canvas conversion and pipe write to overlap the next
 // compositor readback. The worker owns the pixels, never the scratch file.
 // It returns the same image to the producer before another frame is drawn.
-struct Writer {
+pub(super) struct Writer {
     send: SyncSender<(u64, Frame)>,
     done: Receiver<Result<Pixmap>>,
     pending: bool,
 }
 
 impl Writer {
-    fn run<T>(
+    pub fn run<T>(
         pipe: &mut (impl std::io::Write + Send),
         fps: u32,
         canvas: &mut canvas::Canvas,
@@ -198,7 +198,7 @@ impl Writer {
         })
     }
 
-    fn submit(&mut self, tick: u64, frame: Frame) -> Result<()> {
+    pub fn submit(&mut self, tick: u64, frame: Frame) -> Result<()> {
         debug_assert!(!self.pending);
         self.send
             .send((tick, frame))
@@ -207,13 +207,19 @@ impl Writer {
         Ok(())
     }
 
+    pub fn take(&mut self) -> Result<Option<Pixmap>> {
+        if !self.pending {
+            return Ok(None);
+        }
+        self.pending = false;
+        Ok(Some(self.done.recv()??))
+    }
+
     fn finish(&mut self, live: &mut Live) -> Result<()> {
-        if self.pending {
-            let image = self.done.recv()??;
+        if let Some(image) = self.take()? {
             if !live.blended {
                 live.current = Some(image);
             }
-            self.pending = false;
         }
         Ok(())
     }
@@ -263,14 +269,13 @@ impl Sampler<'_> {
     // A poll may coincide with a new focus before the window has committed
     // its first buffer. Keep the previous source until a capture succeeds.
     fn refresh(&mut self, win: &WindowInfo) -> Result<Option<Change>> {
-        let key = Revision::new(win);
-        if self.source.as_ref().is_some_and(|(s, _)| *s == key) {
+        if self.source.as_ref().is_some_and(|(s, _)| s.matches(win)) {
             return Ok(Some(Change::Indicators));
         }
         let Some(Pixels { capture, changes }) = self.input.capture(win.id)? else {
             return Ok(None);
         };
-        self.source = Some((key, capture));
+        self.source = Some((Revision::new(win), capture));
         Ok(Some(match changes {
             None => Change::Pixels,
             Some(regions) if regions.is_empty() => Change::Indicators,

@@ -2,7 +2,7 @@ mod overlay;
 pub(crate) mod pixels;
 mod shm;
 
-pub(crate) use overlay::{header_rows, warmup_font, OverlayCache, OverlayTarget};
+pub(crate) use overlay::{tile_title, cursor_rgba, header_rows, warmup_font, OverlayCache, OverlayTarget};
 pub(crate) use shm::capture as capture_shm;
 
 pub use overlay::{attach_pill_logical_size, detach_start};
@@ -70,7 +70,7 @@ impl CaptureSize {
         };
         let area = pixels::fit(w, h.saturating_add(rows(w)));
         let out_h = area.h.saturating_sub(rows(area.w));
-        if area.w < 240 || out_h < 2 {
+        if (title && area.w < 240) || out_h < 2 {
             return (w, h);
         }
         (area.w, out_h)

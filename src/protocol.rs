@@ -241,6 +241,10 @@ pub struct DaemonInstance {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", content = "args")]
 pub enum IpcRequest {
+    RecordWindows,
+    RecordGrid {
+        sources: Vec<(u64, String)>,
+    },
     RecordSource {
         id: u64,
         path: String,
@@ -419,10 +423,21 @@ pub struct AccessibleElement {
     pub rect: [i32; 4],
 }
 
+// Keep each synchronous compositor request short, even on large grids.
+pub(crate) const GRID_BATCH: usize = 4;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pixels {
+    pub capture: CaptureResult,
+    // Missing means a complete replacement. An empty list means no visible change.
+    pub changes: Option<Vec<crate::render::pixels::Rect>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data")]
 pub enum IpcData {
     Seats(Vec<usize>),
+    RecordWindows(Vec<WindowInfo>),
     RecordPoll {
         now: u64,
         windows: Vec<WindowInfo>,
@@ -430,11 +445,8 @@ pub enum IpcData {
         #[serde(default)]
         overlays: Vec<LiveOverlay>,
     },
-    RecordPixels {
-        capture: CaptureResult,
-        // Missing means a complete replacement. An empty list means no visible change.
-        changes: Option<Vec<crate::render::pixels::Rect>>,
-    },
+    RecordPixels(Pixels),
+    RecordGrid(Vec<(u64, Pixels)>),
     FramePending,
     Handled,
     SharedWindow { seats: Vec<usize> },

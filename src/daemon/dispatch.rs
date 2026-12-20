@@ -382,24 +382,7 @@ fn handle_sync_request(app: &mut AppData, req: IpcRequest) -> Result<IpcData> {
                     );
             }
 
-            // Isolate each spawned app in its own process group so WindowClose can cleanly reap
-            // lingering helper processes (e.g. dbus-run-session) once all its windows are gone.
-            unsafe {
-                cmd.pre_exec(|| {
-                    // Children must not inherit calloop's blocked shutdown signals.
-                    let mut mask = std::mem::zeroed();
-                    libc::sigemptyset(&mut mask);
-                    libc::sigaddset(&mut mask, libc::SIGTERM);
-                    libc::sigaddset(&mut mask, libc::SIGINT);
-                    if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) != 0
-                        || libc::setpgid(0, 0) != 0
-                    {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-
+            session::child_group(&mut cmd);
             let child = cmd
                 .spawn()
                 .with_context(|| format!("failed spawning command {:?}", command))?;

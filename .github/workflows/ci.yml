@@ -46,6 +46,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libwayland-dev \
+            libwayland-bin \
+            wayland-protocols \
+            libcairo2-dev \
+            dbus-daemon \
+            libegl-mesa0 \
+            libgl1-mesa-dri \
+            ffmpeg \
             libxkbcommon-dev \
             libegl-dev \
             libgles2-mesa-dev \
@@ -68,3 +75,14 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked
+
+      - name: Test native multiseat and MCP without a desktop
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+          tools/build-seat-lab.sh target/seat-lab
+          for test in multiseat seat-count mcp-seats; do
+            python3 "tests/$test.py" target/release/wayroom target/seat-lab
+          done
